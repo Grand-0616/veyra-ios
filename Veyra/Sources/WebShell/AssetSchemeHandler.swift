@@ -17,7 +17,7 @@ final class AssetSchemeHandler: NSObject, WKURLSchemeHandler {
             guard let self, let task else { return }
             let response = self.serve(url: task.request.url)
             await MainActor.run {
-                guard let task, self.pendingTasks.removeValue(forKey: ObjectIdentifier(task).hashValue) != nil else { return }
+                guard self.pendingTasks.removeValue(forKey: ObjectIdentifier(task).hashValue) != nil else { return }
                 switch response {
                 case .success(let (mime, data)):
                     guard let url = task.request.url else { return }

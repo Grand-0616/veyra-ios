@@ -622,7 +622,7 @@ enum MiniZip {
             let localExtraLength = u16(data, Int(localOffset) + 28) ?? 0
             let dataOffset = Int(localOffset) + 30 + Int(localNameLength) + Int(localExtraLength)
             out.append(Entry(
-                name: name, method: method,
+                name: name, method: UInt16(method),
                 compressedSize: Int(compressedSize),
                 uncompressedSize: Int(uncompressedSize),
                 dataOffset: dataOffset))
