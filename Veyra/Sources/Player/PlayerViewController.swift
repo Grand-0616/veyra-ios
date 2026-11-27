@@ -1,0 +1,845 @@
+import UIKit
+import AVFoundation
+import AVKit
+
+// MARK: - HeaderAssetLoader（自定义 scheme veyra-load:// + AVAssetResourceLoaderDelegate）
+
+/// 带 Referer/UA/Authorization 头的 URL 播放方案：
+/// 1. 把真实 URL+headers 注册进静态表，得到 veyra-load://<token> 伪 URL；
+/// 2. AVAssetResourceLoaderDelegate 拦截所有加载请求（manifest/分片/密钥/Range 数据），
+///    用 URLSession 带头转发；
+/// 3. m3u8 清单命中时做重写：分片/子清单/#EXT-X-KEY/#EXT-X-MAP 的 URI 全部改写成
+///    veyra-load:// 伪地址，保证后续请求继续走 loader（对齐安卓 LocalPlaybackGateway 的职责）。
+enum HeaderAssetLoader {
+    static let scheme = "veyra-load"
+    private static var registry: [String: (url: URL, headers: [String: String])] = [:]
+    private static let lock = NSLock()
+    /// 首请求后的清单内容缓存（重写过的 m3u8 直接复用）
+    private static var manifestCache: [String: Data] = [:]
+    /// 序列号；防 token 猜测
+    private static var counter = 0
+
+    /// 注册真实 URL 与请求头，返回可交给 AVPlayer 的伪 URL。
+    static func register(url: URL, headers: [String: String]) -> URL {
+        lock.lock()
+        counter += 1
+        let token = "\(counter)-\(UUID().uuidString.prefix(8))"
+        registry[token] = (url, headers)
+        lock.unlock()
+        return URL(string: "\(scheme)://\(token)")!
+    }
+
+    static func lookup(_ token: String) -> (url: URL, headers: [String: String])? {
+        lock.lock()
+        defer { lock.unlock() }
+        return registry[token]
+    }
+
+    static func cacheManifest(token: String, data: Data) {
+        lock.lock()
+        manifestCache[token] = data
+        lock.unlock()
+    }
+
+    static func cachedManifest(token: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return manifestCache[token]
+    }
+
+    /// 建带 loader 的 AVPlayerItem（asset 绑定 delegate）。
+    static func makeItem(url: URL) -> AVPlayerItem {
+        let asset = AVURLAsset(url: url)
+        asset.resourceLoader.setDelegate(Loader.shared, queue: Loader.queue)
+        return AVPlayerItem(asset: asset)
+    }
+
+    /// ResourceLoader delegate 单例
+    final class Loader: NSObject, AVAssetResourceLoaderDelegate {
+        static let shared = Loader()
+        static let queue = DispatchQueue(label: "veyra.resource-loader")
+
+        func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
+                            shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
+            guard let url = loadingRequest.request.url,
+                  url.scheme == HeaderAssetLoader.scheme else { return false }
+            let token = url.host ?? ""
+            guard let entry = HeaderAssetLoader.lookup(token) else {
+                loadingRequest.finishLoading(with: BridgeError("资源已失效"))
+                return true
+            }
+            // 清单缓存命中（seek 后 AVPlayer 会重新要 manifest）
+            if let cached = HeaderAssetLoader.cachedManifest(token),
+               (loadingRequest.contentInformationRequest == nil || cachedManifestReusable) {
+                loadingRequest.dataRequest?.respond(with: cached)
+                loadingRequest.finishLoading()
+                return true
+            }
+            let task = LoaderTask(entry: entry, token: token, request: loadingRequest)
+            task.start()
+            return true
+        }
+
+        /// 只对 m3u8 重写缓存启用（避免 mp4 数据块复用错位）
+        private var cachedManifestReusable: Bool { true }
+
+        func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
+                            didCancel loadingRequest: AVAssetResourceLoadingRequest) {
+            // 播放器放弃的请求：交给 URLSession 自动完成/取消即可
+        }
+    }
+
+    /// 单个加载请求的处理：带头发 Range/GET，mp4 直转 dataRequest，m3u8 先重写。
+    final class LoaderTask {
+        let entry: (url: URL, headers: [String: String])
+        let token: String
+        let request: AVAssetResourceLoadingRequest
+        private var urlTask: URLSessionDataTask?
+
+        init(entry: (url: URL, headers: [String: String]), token: String,
+             request: AVAssetResourceLoadingRequest) {
+            self.entry = entry
+            self.token = token
+            self.request = request
+        }
+
+        func start() {
+            var req = URLRequest(url: entry.url)
+            req.timeoutInterval = 20
+            for (k, v) in entry.headers { req.setValue(v, forHTTPHeaderField: k) }
+            if let dataRequest = request.dataRequest {
+                // AVPlayer 对自定义 scheme 默认无 Range 概念：把请求区间翻译成 Range 头
+                let offset = dataRequest.requestedOffset
+                let length = dataRequest.requestedLength
+                if length > 0 && length < Int64.max / 2 {
+                    req.setValue("bytes=\(offset)-\(offset + Int64(length) - 1)", forHTTPHeaderField: "Range")
+                } else if offset > 0 {
+                    req.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
+                }
+            }
+            urlTask = URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+                guard let self else { return }
+                if let error {
+                    self.request.finishLoading(with: error)
+                    return
+                }
+                guard let http = response as? HTTPURLResponse, let data else {
+                    self.request.finishLoading(with: BridgeError("加载失败"))
+                    return
+                }
+                let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                if contentType.contains("mpegurl") || contentType.contains("m3u8")
+                    || self.entry.url.pathExtension.lowercased() == "m3u8" {
+                    // HLS 清单：重写 URI 后回填 + 缓存
+                    let rewritten = HeaderAssetLoader.rewriteManifest(data: data, token: self.token)
+                    HeaderAssetLoader.cacheManifest(token: self.token, data: rewritten)
+                    if let info = self.request.contentInformationRequest {
+                        info.contentType = "application/vnd.apple.mpegurl"
+                        info.contentLength = Int64(rewritten.count)
+                        info.byteRangeAccessSupported = false
+                    }
+                    self.request.dataRequest?.respond(with: rewritten)
+                    self.request.finishLoading()
+                    return
+                }
+                // mp4 / 分片 / 密钥：直接回填数据
+                if let info = self.request.contentInformationRequest {
+                    info.contentType = AVFileType.mp4.rawValue
+                    let total = http.expectedContentLength > 0 ? http.expectedContentLength : Int64(data.count)
+                    info.contentLength = total
+                    info.byteRangeAccessSupported = (http.statusCode == 206)
+                }
+                // 200 且带 Range：可能整段回来了，按 offset 裁剪
+                var payload = data
+                if let dataRequest = self.request.dataRequest, dataRequest.requestedOffset > 0,
+                   http.statusCode == 200, data.count > Int(dataRequest.requestedOffset) {
+                    payload = data.subdata(in: Int(dataRequest.requestedOffset)..<data.count)
+                }
+                self.request.dataRequest?.respond(with: payload)
+                self.request.finishLoading()
+            }
+            urlTask?.resume()
+        }
+    }
+
+    /// m3u8 重写：行级 URI 与 URI="..." 属性替换为 veyra-load://<token>/<seq> 伪地址。
+    static func rewriteManifest(data: Data, token: String) -> Data {
+        guard let text = String(data: data, encoding: .utf8) else { return data }
+        var lineNo = 0
+        var lines: [String] = []
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : String(rawLine)
+            lineNo += 1
+            if line.isEmpty || line.hasPrefix("#") {
+                // #EXT-X-KEY:...URI="..." / #EXT-X-MAP:URI="..."
+                if line.contains("URI=\"") {
+                    let replaced = replaceURIAttribute(line: line, token: token, lineNo: lineNo)
+                    lines.append(replaced)
+                } else {
+                    lines.append(line)
+                }
+            } else {
+                // 分片 / 子清单地址
+                let rewritten = childURL(for: line, base: lookup(token)?.url, token: token, lineNo: lineNo)
+                lines.append(rewritten)
+            }
+        }
+        return lines.joined(separator: "\n").data(using: .utf8) ?? data
+    }
+
+    private static func replaceURIAttribute(line: String, token: String, lineNo: Int) -> String {
+        guard let regex = try? NSRegularExpression(pattern: "URI=\"([^\"]+)\"") else { return line }
+        var result = line
+        let matches = regex.matches(in: line, range: NSRange(line.startIndex..., in: line))
+        for m in matches.reversed() {
+            guard let full = Range(m.range, in: line), let value = Range(m.range(at: 1), in: line) else { continue }
+            let rewritten = childURL(for: String(line[value]), base: lookup(token)?.url, token: token, lineNo: lineNo)
+            result = result.replacingCharacters(in: full, with: "URI=\"\(rewritten)\"")
+        }
+        return result
+    }
+
+    /// 子资源地址：绝对/相对 → 伪 URL（token-line 命名空间，loader 直接从注册表取父 URL 拼相对路径）
+    static func childURL(for uri: String, base: URL?, token: String, lineNo: Int) -> String {
+        guard let base else { return uri }
+        let absolute: URL
+        if uri.hasPrefix("http://") || uri.hasPrefix("https://") {
+            absolute = URL(string: uri) ?? base
+        } else if uri.hasPrefix("/") {
+            absolute = URL(string: "\(base.scheme ?? "https")://\(base.host ?? "")\(uri)") ?? base
+        } else {
+            absolute = base.appendingPathComponent(uri)
+        }
+        // 子资源单独注册（带上与父一致的 headers）
+        let headers = lookup(token)?.headers ?? [:]
+        let childToken = register(url: absolute, headers: headers)
+        return childToken.absoluteString
+    }
+}
+
+// MARK: - PlayerViewController（全屏播放器，UIKit）
+
+/// 全屏播放：AVQueuePlayer 逐集取流 append（等价安卓秒播 PlayerKeeper 的 iOS 简化版）。
+/// UI：顶部标题+集数；底部播放/暂停、进度条、上/下集、倍速（0.5–3x）、关闭。
+/// 手势：单击显隐控制层；双击左右 ±10s。竖屏 aspectFit 黑边。
+final class PlayerViewController: UIViewController {
+
+    typealias ItemResolver = (String, Int, String, @escaping (PlayableEpisode?) -> Void) -> Void
+    typealias ProgressWriter = (ProgressRecord) -> Void
+    typealias SeriesAdvanceHandler = (Int) -> Void
+    typealias ResumeProvider = (String, Int) -> Double
+
+    let payload: PlayerPayload
+    private let itemResolver: ItemResolver
+    private let progressWriter: ProgressWriter
+    private let seriesAdvanceHandler: SeriesAdvanceHandler
+    private let resumeProvider: ResumeProvider
+
+    private var player: AVQueuePlayer!
+    private var timeObserver: Any?
+    private var statusObservers: [NSKeyValueObservation] = []
+
+    // 剧集状态
+    private var episodes: [Int] = []          // 本片的集号序列
+    private var currentIndex = 0              // episodes 下标
+    private var pendingItems: [Int: PlayableEpisode] = [:]  // 已建好的后续集
+    private var itemLoaded = false
+    private var nextSeriesIndex: Int          // queue 中的片下标（刷剧换片用）
+
+    // 进度
+    private var lastSaveTime: Double = 0
+    private var seekOnReady: Double = 0       // 起播续播位置（秒）
+    private var didApplySeek = false
+
+    // UI
+    private let containerView = UIView()
+    private let playerLayer = AVPlayerLayer()
+    private let controlsView = UIView()
+    private let titleLabel = UILabel()
+    private let episodeLabel = UILabel()
+    private let playButton = UIButton(type: .system)
+    private let slider = UISlider()
+    private let currentTimeLabel = UILabel()
+    private let durationLabel = UILabel()
+    private let prevButton = UIButton(type: .system)
+    private let nextButton = UIButton(type: .system)
+    private let rateButton = UIButton(type: .system)
+    private let closeButton = UIButton(type: .system)
+    private let loadingIndicator = UIActivityIndicatorView(style: .large)
+    private let errorLabel = UILabel()
+    private var controlsHidden = false
+    private var hideWork: DispatchWorkItem?
+    private let rateOptions: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0]
+    private var currentRate: Float = 1.0
+
+    init(payload: PlayerPayload, itemResolver: @escaping ItemResolver,
+         progressWriter: @escaping ProgressWriter, seriesAdvanceHandler: @escaping SeriesAdvanceHandler,
+         resumeProvider: @escaping ResumeProvider = { _, _ in 0 }) {
+        self.payload = payload
+        self.itemResolver = itemResolver
+        self.progressWriter = progressWriter
+        self.seriesAdvanceHandler = seriesAdvanceHandler
+        self.resumeProvider = resumeProvider
+        self.episodes = payload.effectiveEpisodes
+        self.currentIndex = max(0, episodes.firstIndex(of: payload.episode) ?? 0)
+        self.nextSeriesIndex = payload.index
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) 未支持") }
+
+    override var prefersStatusBarHidden: Bool { true }
+    override var prefersHomeIndicatorAutoHidden: Bool { true }
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .portrait }
+
+    // MARK: 生命周期
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        buildPlayer()
+        buildUI()
+        installGestures()
+        loadCurrentEpisode()
+        startAutoHide()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        player.play()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        saveProgressNow(completed: false)
+    }
+
+    deinit {
+        if let observer = timeObserver { player?.removeTimeObserver(observer) }
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    // MARK: 对外控制（BingeService 转发）
+
+    /// 当前 queue 片下标
+    var currentSeriesIndex: Int { nextSeriesIndex }
+
+    /// 换 queue 下标（刷剧 next/prev）
+    func advanceSeries(to index: Int) {
+        guard payload.queue.indices.contains(index) else { return }
+        nextSeriesIndex = index
+        let item = payload.queue[index]
+        let newPayload = PlayerPayload(args: [
+            "source": payload.source, "item": item, "queue": payload.queue,
+            "index": index, "episode": 1,
+            "episodes": payload.queue.count > 1 ? [] : (payload.item?["episodes"] ?? []),
+        ])
+        episodes = newPayload.effectiveEpisodes.isEmpty ? [1] : newPayload.effectiveEpisodes
+        currentIndex = 0
+        didApplySeek = false
+        seekOnReady = 0
+        itemLoaded = false
+        pendingItems.removeAll()
+        updateHeader()
+        loadCurrentEpisode()
+        seriesAdvanceHandler(index)
+    }
+
+    func pausePlayback() { player.pause() }
+    func resumePlayback() { player.play() }
+
+    /// binge-full：当前剧从指定集开播
+    func jumpToEpisode(_ episode: Int) {
+        if let idx = episodes.firstIndex(of: episode) {
+            currentIndex = idx
+            itemLoaded = false
+            loadCurrentEpisode()
+        }
+    }
+
+    // MARK: 播放编排
+
+    private func buildPlayer() {
+        player = AVQueuePlayer()
+        player.automaticallyWaitsToMinimizeStalling = true
+        playerLayer.player = player
+        playerLayer.videoGravity = .resizeAspect
+        playerLayer.frame = view.bounds
+        containerView.frame = view.bounds
+        containerView.backgroundColor = .black
+        containerView.layer.addSublayer(playerLayer)
+        view.addSubview(containerView)
+
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(itemDidPlayToEnd),
+            name: .AVPlayerItemDidPlayToEndTime, object: nil)
+
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(value: 1, timescale: 2), queue: .main) { [weak self] time in
+                self?.tick(time: time)
+            }
+    }
+
+    /// 加载当前集：resolver 取流 → 入队播放 + 预建下一集
+    private func loadCurrentEpisode() {
+        let episodeNumber = episodes.indices.contains(currentIndex) ? episodes[currentIndex] : 1
+        let seriesId = payload.itemId.isEmpty ? payload.itemTitle : payload.itemId
+        let source = payload.source
+        loadingIndicator.startAnimating()
+        errorLabel.isHidden = true
+        let positionOverride = payload.position / 1000
+        itemResolver(seriesId, episodeNumber, source) { [weak self] playable in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.loadingIndicator.stopAnimating()
+                guard let playable else {
+                    self.showError("第 \(episodeNumber) 集取流失败，请重试或换集")
+                    return
+                }
+                // 续播位置：restart 跳过；payload.position（投屏带入）优先
+                if !self.didApplySeek {
+                    if positionOverride > 0 {
+                        self.seekOnReady = positionOverride
+                    } else if !self.payload.restart {
+                        self.seekOnReady = self.resumePositionLocal(episode: episodeNumber)
+                    }
+                }
+                self.enqueue(playable: playable)
+                self.observe(item: playable.item)
+                self.player.play()
+                self.itemLoaded = true
+                self.updateHeader()
+                self.prewarmNext()
+            }
+        }
+    }
+
+    private func enqueue(playable: PlayableEpisode) {
+        player.removeAllItems()
+        player.insert(playable.item, after: nil)
+        if playable.item.status == .readyToPlay, seekOnReady > 0, !didApplySeek {
+            applyResumeSeek()
+        } else {
+            // 等状态就绪再 seek（KVO 回调里处理）
+            statusObservers.append(playable.item.observe(\.status) { [weak self] item, _ in
+                DispatchQueue.main.async {
+                    guard let self, item.status == .readyToPlay, self.seekOnReady > 0, !self.didApplySeek else { return }
+                    self.applyResumeSeek()
+                }
+            })
+        }
+    }
+
+    private func applyResumeSeek() {
+        didApplySeek = true
+        let target = CMTime(seconds: seekOnReady, preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: CMTime(value: 1, timescale: 2))
+        seekOnReady = 0
+    }
+
+    private func observe(item: AVPlayerItem) {
+        statusObservers.append(item.observe(\.status) { [weak self] item, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if item.status == .failed {
+                    self.showError("播放失败：\(item.error?.localizedDescription ?? "未知错误")")
+                }
+            }
+        })
+    }
+
+    /// 预建下一集（等价安卓 standby 播放器的 iOS 简化）
+    private func prewarmNext() {
+        let nextIndex = currentIndex + 1
+        guard episodes.indices.contains(nextIndex) else { return }
+        let episodeNumber = episodes[nextIndex]
+        let seriesId = payload.itemId.isEmpty ? payload.itemTitle : payload.itemId
+        guard pendingItems[episodeNumber] == nil else { return }
+        itemResolver(seriesId, episodeNumber, payload.source) { [weak self] playable in
+            DispatchQueue.main.async {
+                guard let self, let playable else { return }
+                self.pendingItems[episodeNumber] = playable
+            }
+        }
+    }
+
+    @objc private func itemDidPlayToEnd(_ note: Notification) {
+        guard let finished = note.object as? AVPlayerItem,
+              finished === player.currentItem else { return }
+        saveProgressNow(completed: true)
+        goNextEpisode()
+    }
+
+    private func goNextEpisode() {
+        let nextIndex = currentIndex + 1
+        if episodes.indices.contains(nextIndex) {
+            currentIndex = nextIndex
+            didApplySeek = false
+            seekOnReady = 0
+            itemLoaded = false
+            loadingIndicator.startAnimating()
+            let episodeNumber = episodes[currentIndex]
+            if let warmed = pendingItems.removeValue(forKey: episodeNumber) {
+                // 秒播：预建 item 直接入队
+                enqueue(playable: warmed)
+                observe(item: warmed.item)
+                player.play()
+                itemLoaded = true
+                updateHeader()
+                prewarmNext()
+            } else {
+                loadCurrentEpisode()
+            }
+            return
+        }
+        // 本片集全部播完：queue 有下一部（刷剧池）→ 自动换片；否则退出
+        let nextSeries = nextSeriesIndex + 1
+        if payload.queue.indices.contains(nextSeries) {
+            advanceSeries(to: nextSeries)
+        } else {
+            close(nil)
+        }
+    }
+
+    private func goPrevEpisode() {
+        guard currentIndex > 0 else { return }
+        currentIndex -= 1
+        didApplySeek = false
+        seekOnReady = 0
+        itemLoaded = false
+        loadCurrentEpisode()
+    }
+
+    /// 续播位置：本地记录（PlayerService.resumeProvider 读取 progress.<id>:<ep>）
+    private func resumePositionLocal(episode: Int) -> Double {
+        let seriesId = payload.itemId.isEmpty ? payload.itemTitle : payload.itemId
+        return resumeProvider(seriesId, episode)
+    }
+
+    // MARK: 进度回写
+
+    private func tick(time: CMTime) {
+        let seconds = time.seconds
+        guard seconds.isFinite, seconds >= 0 else { return }
+        let duration = player.currentItem?.duration.seconds ?? 0
+        if duration.isFinite, duration > 0 {
+            if !slider.isTracking {
+                slider.value = Float(seconds / duration)
+                currentTimeLabel.text = format(seconds)
+                durationLabel.text = format(duration)
+            }
+            if seconds - lastSaveTime >= 5 {
+                lastSaveTime = seconds
+                saveProgressNow(completed: false)
+            }
+        }
+    }
+
+    private func saveProgressNow(completed: Bool) {
+        guard itemLoaded, episodes.indices.contains(currentIndex) else { return }
+        let position = player.currentTime().seconds
+        let duration = player.currentItem?.duration.seconds ?? 0
+        guard position.isFinite, duration.isFinite, duration > 0 else { return }
+        // 播完置 completed；接近结尾（>95%）也视为完成
+        let isDone = completed || position > duration * 0.95
+        let record = ProgressRecord(
+            id: payload.itemId.isEmpty ? payload.itemTitle : payload.itemId,
+            episode: episodes[currentIndex],
+            episodeCount: episodes.count,
+            title: payload.itemTitle,
+            cover: payload.itemCover,
+            position: min(position, duration),
+            duration: duration,
+            completed: isDone)
+        progressWriter(record)
+    }
+
+    // MARK: UI
+
+    private func buildUI() {
+        containerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        playerLayer.frame = view.bounds
+
+        loadingIndicator.color = .white
+        loadingIndicator.center = view.center
+        loadingIndicator.startAnimating()
+        view.addSubview(loadingIndicator)
+
+        errorLabel.textColor = .white
+        errorLabel.font = .systemFont(ofSize: 15)
+        errorLabel.numberOfLines = 0
+        errorLabel.textAlignment = .center
+        errorLabel.isHidden = true
+        errorLabel.frame = CGRect(x: 30, y: view.bounds.midY - 40, width: view.bounds.width - 60, height: 80)
+        errorLabel.autoresizingMask = [.flexibleWidth, .flexibleLeftMargin, .flexibleRightMargin]
+        view.addSubview(errorLabel)
+
+        controlsView.frame = view.bounds
+        controlsView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        controlsView.backgroundColor = UIColor.black.withAlphaComponent(0.35)
+        view.addSubview(controlsView)
+
+        let safe = view.safeAreaInsets
+        // 顶部：关闭 + 标题 + 集数
+        closeButton.setTitle("✕", for: .normal)
+        closeButton.tintColor = .white
+        closeButton.titleLabel?.font = .systemFont(ofSize: 18, weight: .bold)
+        closeButton.frame = CGRect(x: 16, y: safe.top + 8, width: 40, height: 40)
+        closeButton.addTarget(self, action: #selector(close(_:)), for: .touchUpInside)
+        controlsView.addSubview(closeButton)
+
+        titleLabel.text = payload.itemTitle
+        titleLabel.textColor = .white
+        titleLabel.font = .systemFont(ofSize: 16, weight: .semibold)
+        titleLabel.frame = CGRect(x: 64, y: safe.top + 10, width: view.bounds.width - 128, height: 22)
+        titleLabel.autoresizingMask = [.flexibleWidth]
+        controlsView.addSubview(titleLabel)
+
+        episodeLabel.textColor = UIColor(white: 1, alpha: 0.75)
+        episodeLabel.font = .systemFont(ofSize: 12)
+        episodeLabel.frame = CGRect(x: 64, y: safe.top + 32, width: view.bounds.width - 128, height: 16)
+        episodeLabel.autoresizingMask = [.flexibleWidth]
+        controlsView.addSubview(episodeLabel)
+
+        // 底部控制条
+        let bottomY = view.bounds.height - safe.bottom - 100
+        var y = bottomY
+        slider.minimumValue = 0
+        slider.maximumValue = 1
+        slider.tintColor = .white
+        slider.frame = CGRect(x: 20, y: y, width: view.bounds.width - 40, height: 30)
+        slider.autoresizingMask = [.flexibleWidth]
+        slider.addTarget(self, action: #selector(sliderChanged(_:)), for: .valueChanged)
+        slider.addTarget(self, action: #selector(sliderFinished(_:)), for: [.touchUpInside, .touchUpOutside])
+        controlsView.addSubview(slider)
+
+        y += 36
+        currentTimeLabel.textColor = UIColor(white: 1, alpha: 0.8)
+        currentTimeLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        currentTimeLabel.text = "00:00"
+        currentTimeLabel.frame = CGRect(x: 20, y: y, width: 60, height: 16)
+        controlsView.addSubview(currentTimeLabel)
+
+        durationLabel.textColor = UIColor(white: 1, alpha: 0.8)
+        durationLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        durationLabel.text = "00:00"
+        durationLabel.frame = CGRect(x: view.bounds.width - 80, y: y, width: 60, height: 16)
+        durationLabel.autoresizingMask = [.flexibleLeftMargin]
+        durationLabel.textAlignment = .right
+        controlsView.addSubview(durationLabel)
+
+        y += 24
+        prevButton.setTitle("⏮ 上一集", for: .normal)
+        styleControl(prevButton)
+        prevButton.frame = CGRect(x: 20, y: y, width: 110, height: 44)
+        prevButton.addTarget(self, action: #selector(prevEpisode(_:)), for: .touchUpInside)
+        controlsView.addSubview(prevButton)
+
+        playButton.setTitle("⏸", for: .normal)
+        styleControl(playButton)
+        playButton.setTitle("▶︎", for: .selected)
+        playButton.frame = CGRect(x: (view.bounds.width - 60) / 2, y: y, width: 60, height: 44)
+        playButton.addTarget(self, action: #selector(togglePlay(_:)), for: .touchUpInside)
+        controlsView.addSubview(playButton)
+
+        nextButton.setTitle("下一集 ⏭", for: .normal)
+        styleControl(nextButton)
+        nextButton.frame = CGRect(x: view.bounds.width - 130, y: y, width: 110, height: 44)
+        nextButton.autoresizingMask = [.flexibleLeftMargin]
+        nextButton.addTarget(self, action: #selector(nextEpisode(_:)), for: .touchUpInside)
+        controlsView.addSubview(nextButton)
+
+        rateButton.setTitle("倍速 1.0x", for: .normal)
+        styleControl(rateButton)
+        rateButton.frame = CGRect(x: 20, y: y + 48, width: 110, height: 36)
+        rateButton.addTarget(self, action: #selector(cycleRate(_:)), for: .touchUpInside)
+        controlsView.addSubview(rateButton)
+
+        updateHeader()
+    }
+
+    private func styleControl(_ button: UIButton) {
+        button.tintColor = .white
+        button.setTitleColor(.white, for: .normal)
+        button.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
+    }
+
+    private func updateHeader() {
+        let episodeNumber = episodes.indices.contains(currentIndex) ? episodes[currentIndex] : 1
+        var label = "第 \(episodeNumber) 集 / 共 \(episodes.count) 集"
+        if payload.queue.count > 1 {
+            label += " · 剧单 \(nextSeriesIndex + 1)/\(payload.queue.count)"
+        }
+        episodeLabel.text = label
+        playButton.isSelected = false
+    }
+
+    private func installGestures() {
+        let single = UITapGestureRecognizer(target: self, action: #selector(toggleControls(_:)))
+        single.numberOfTapsRequired = 1
+        containerView.addGestureRecognizer(single)
+
+        let double = UITapGestureRecognizer(target: self, action: #selector(doubleTapped(_:)))
+        double.numberOfTapsRequired = 2
+        containerView.addGestureRecognizer(double)
+        single.require(toFail: double)
+    }
+
+    // MARK: 控件事件
+
+    @objc private func togglePlay(_ sender: UIButton) {
+        if player.timeControlStatus == .playing {
+            player.pause()
+            saveProgressNow(completed: false)
+            sender.isSelected = true
+        } else {
+            player.play()
+            sender.isSelected = false
+        }
+        startAutoHide()
+    }
+
+    @objc private func sliderChanged(_ sender: UISlider) {
+        let duration = player.currentItem?.duration.seconds ?? 0
+        guard duration.isFinite, duration > 0 else { return }
+        currentTimeLabel.text = format(Double(sender.value) * duration)
+    }
+
+    @objc private func sliderFinished(_ sender: UISlider) {
+        let duration = player.currentItem?.duration.seconds ?? 0
+        guard duration.isFinite, duration > 0 else { return }
+        let target = CMTime(seconds: Double(sender.value) * duration, preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: CMTime(value: 1, timescale: 2))
+        didApplySeek = true
+        startAutoHide()
+    }
+
+    @objc private func prevEpisode(_ sender: UIButton) { goPrevEpisode(); startAutoHide() }
+    @objc private func nextEpisode(_ sender: UIButton) { goNextEpisode(); startAutoHide() }
+
+    @objc private func cycleRate(_ sender: UIButton) {
+        guard let idx = rateOptions.firstIndex(of: currentRate) else { return }
+        let next = rateOptions[(idx + 1) % rateOptions.count]
+        currentRate = next
+        player.rate = next
+        sender.setTitle("倍速 \(trimRate(next))x", for: .normal)
+        startAutoHide()
+    }
+
+    private func trimRate(_ rate: Float) -> String {
+        rate == rate.rounded() ? String(Int(rate)) : String(format: "%.2f", rate).replacingOccurrences(of: "0*$", with: "").replacingOccurrences(of: "\\.$", with: "")
+    }
+
+    @objc private func close(_ sender: UIButton?) {
+        saveProgressNow(completed: false)
+        player.pause()
+        player.removeAllItems()
+        dismiss(animated: true)
+    }
+
+    // MARK: 手势
+
+    @objc private func toggleControls(_ sender: UITapGestureRecognizer) {
+        controlsHidden.toggle()
+        UIView.animate(withDuration: 0.22) {
+            self.controlsView.alpha = self.controlsHidden ? 0 : 1
+        }
+        if !controlsHidden { startAutoHide() }
+    }
+
+    @objc private func doubleTapped(_ sender: UITapGestureRecognizer) {
+        let x = sender.location(in: containerView).x
+        if x < containerView.bounds.midX {
+            seekBy(-10)
+            flashHint("« 10s")
+        } else {
+            seekBy(10)
+            flashHint("10s »")
+        }
+    }
+
+    private var hintLabel: UILabel?
+
+    private func flashHint(_ text: String) {
+        if hintLabel == nil {
+            let label = UILabel()
+            label.textColor = .white
+            label.font = .systemFont(ofSize: 14, weight: .semibold)
+            label.textAlignment = .center
+            view.addSubview(label)
+            hintLabel = label
+        }
+        guard let hint = hintLabel else { return }
+        hint.text = text
+        hint.sizeToFit()
+        hint.center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+        hint.alpha = 1
+        UIView.animate(withDuration: 0.5, delay: 0.5, options: [], animations: { hint.alpha = 0 })
+    }
+
+    private func seekBy(_ delta: Double) {
+        let duration = player.currentTime().seconds + delta
+        guard duration.isFinite else { return }
+        let clamped = max(0, min(duration, (player.currentItem?.duration.seconds ?? duration)))
+        player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600),
+                    toleranceBefore: .zero, toleranceAfter: CMTime(value: 1, timescale: 2))
+        didApplySeek = true
+    }
+
+    private func startAutoHide() {
+        hideWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.player.timeControlStatus == .playing else { return }
+            self.controlsHidden = true
+            UIView.animate(withDuration: 0.22) { self.controlsView.alpha = 0 }
+        }
+        hideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: work)
+    }
+
+    private func showError(_ message: String) {
+        loadingIndicator.stopAnimating()
+        errorLabel.text = message
+        errorLabel.isHidden = false
+        controlsView.alpha = 1
+    }
+
+    private func format(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "00:00" }
+        let total = Int(seconds)
+        if total >= 3600 {
+            return String(format: "%d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
+        }
+        return String(format: "%02d:%02d", total / 60, total % 60)
+    }
+
+    // 布局变化（旋转防护；本 app 锁竖屏，仍处理安全区变化）
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        containerView.frame = view.bounds
+        playerLayer.frame = containerView.bounds
+        let safe = view.safeAreaInsets
+        closeButton.frame.origin.y = safe.top + 8
+        titleLabel.frame.origin.y = safe.top + 10
+        episodeLabel.frame.origin.y = safe.top + 32
+        let bottom = view.bounds.height - safe.bottom - 100
+        slider.frame.origin.y = bottom
+        let row = bottom + 36
+        currentTimeLabel.frame.origin.y = row
+        durationLabel.frame.origin.y = row
+        let row2 = row + 24
+        prevButton.frame.origin.y = row2
+        playButton.frame.origin.y = row2
+        playButton.frame.origin.x = (view.bounds.width - playButton.bounds.width) / 2
+        nextButton.frame.origin.y = row2
+        rateButton.frame.origin.y = row2 + 48
+    }
+}
+
+extension PlayerViewController: UIGestureRecognizerDelegate {
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        // 两个双击手势（左右）需要共存判定位移方向
+        true
+    }
+}
