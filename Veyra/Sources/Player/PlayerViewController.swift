@@ -69,7 +69,7 @@ enum HeaderAssetLoader {
                 return true
             }
             // 清单缓存命中（seek 后 AVPlayer 会重新要 manifest）
-            if let cached = HeaderAssetLoader.cachedManifest(token),
+            if let cached = HeaderAssetLoader.cachedManifest(token: token),
                (loadingRequest.contentInformationRequest == nil || cachedManifestReusable) {
                 loadingRequest.dataRequest?.respond(with: cached)
                 loadingRequest.finishLoading()
@@ -136,7 +136,7 @@ enum HeaderAssetLoader {
                     if let info = self.request.contentInformationRequest {
                         info.contentType = "application/vnd.apple.mpegurl"
                         info.contentLength = Int64(rewritten.count)
-                        info.byteRangeAccessSupported = false
+                        info.isByteRangeAccessSupported = false
                     }
                     self.request.dataRequest?.respond(with: rewritten)
                     self.request.finishLoading()
@@ -147,7 +147,7 @@ enum HeaderAssetLoader {
                     info.contentType = AVFileType.mp4.rawValue
                     let total = http.expectedContentLength > 0 ? http.expectedContentLength : Int64(data.count)
                     info.contentLength = total
-                    info.byteRangeAccessSupported = (http.statusCode == 206)
+                    info.isByteRangeAccessSupported = (http.statusCode == 206)
                 }
                 // 200 且带 Range：可能整段回来了，按 offset 裁剪
                 var payload = data

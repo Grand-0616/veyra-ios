@@ -21,7 +21,7 @@ final class AssetSchemeHandler: NSObject, WKURLSchemeHandler {
                 switch response {
                 case .success(let (mime, data)):
                     guard let url = task.request.url else { return }
-                    task.didReceive(URLResponse(url: url, mimeType: mime, expectedContentLength: Int64(data.count), textEncodingName: "utf-8"))
+                    task.didReceive(URLResponse(url: url, mimeType: mime, expectedContentLength: Int(data.count), textEncodingName: "utf-8"))
                     task.didReceive(data)
                     task.didFinish()
                 case .failure(let message):

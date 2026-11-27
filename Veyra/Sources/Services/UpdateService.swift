@@ -108,6 +108,9 @@ final class UpdateService {
         let n = max(a.count, b.count, 3)
         let x = a + Array(repeating: 0, count: max(0, n - a.count))
         let y = b + Array(repeating: 0, count: max(0, n - b.count))
-        return x > y
+        for (lhs, rhs) in zip(x, y) {
+            if lhs != rhs { return lhs > rhs }
+        }
+        return false
     }
 }

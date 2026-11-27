@@ -42,7 +42,7 @@ final class RemoteStorageService {
         guard let input = args["server"] as? [String: Any] else {
             throw BridgeError("缺少服务器配置")
         }
-        let normalized = try normalizeServer(input)
+        var normalized = try normalizeServer(input)
         var servers = Self.storedServers()
         let id = normalized["id"] as? String ?? ""
         var replaced = false

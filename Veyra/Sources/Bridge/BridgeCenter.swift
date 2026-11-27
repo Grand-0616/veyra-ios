@@ -101,8 +101,8 @@ final class BridgeCenter: NSObject, WKScriptMessageHandler {
         let status = safe.top / scale
         let bottom = safe.bottom / scale
         let left = safe.left / scale
-        evaluate("window.hgWindowInsets && window.hgWindowInsets(\(status.decimal(2)))")
-        evaluate("window.hgSafeInsets && window.hgSafeInsets && window.hgSafeInsets(\(bottom.decimal(2)), \(left.decimal(2)))")
+        evaluate("window.hgWindowInsets && window.hgWindowInsets(\(Double(status).decimal(2)))")
+        evaluate("window.hgSafeInsets && window.hgSafeInsets && window.hgSafeInsets(\(Double(bottom).decimal(2)), \(Double(left).decimal(2)))")
     }
 
     func handleForeground() {

@@ -20,7 +20,16 @@ final class ShellController: UIViewController {
         .default
     }
 
-    override var prefersHomeIndicatorAutoHidden: Bool { true }
+    override var prefersStatusBarHidden: Bool { detailMode }
+    override var prefersHomeIndicatorAutoHidden: Bool { detailMode }
+
+    /// Android 端详情页沉浸模式等价：隐藏状态栏 + Home 指示条。
+    private var detailMode = false
+    func setDetailMode(_ enabled: Bool) {
+        detailMode = enabled
+        setNeedsStatusBarAppearanceUpdate()
+        setNeedsUpdateOfHomeIndicatorAutoHidden()
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -31,7 +40,6 @@ final class ShellController: UIViewController {
         let config = WKWebViewConfiguration()
         config.userContentController = bridge.makeUserContentController()
         config.setURLSchemeHandler(AssetSchemeHandler(bridge: bridge), forURLScheme: "appassets")
-        config.allowsInlinePredictions = false
         config.allowsAirPlayForMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.suppressesIncrementalRendering = false

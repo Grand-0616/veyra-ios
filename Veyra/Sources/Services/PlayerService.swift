@@ -213,7 +213,7 @@ final class PlayerService {
             let key = streamCacheKey(id: seriesId, episode: episode)
             prewarmLock.lock()
             let warmed = prewarmedItems[key]
-            prewarmLock.removeValue(forKey: key)
+            prewarmedItems.removeValue(forKey: key)
             prewarmLock.unlock()
             if let warmed {
                 completion(warmed)
@@ -286,7 +286,7 @@ final class PlayerService {
         var index = store.object("veyra.progress.index") as? [String: Any] ?? [:]
         index[record.id] = [
             "episode": record.episode,
-            "updatedAt": record.updatedAt,
+            "updatedAt": Int(Date().timeIntervalSince1970 * 1000),
         ]
         store.setObject(index, for: "veyra.progress.index")
         if record.completed {

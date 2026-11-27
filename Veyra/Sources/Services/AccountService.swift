@@ -113,8 +113,6 @@ final class AccountService {
 
     // MARK: dispatch actions
 
-    func profile() -> [String: Any] { profile }
-
     func login(_ args: [String: Any]) async throws -> [String: Any] {
         try await authPost("/api/login", args)
     }
@@ -127,14 +125,18 @@ final class AccountService {
         if let server = args["server"] as? String, !server.isEmpty {
             backend.base = server
         }
-        let body: [String: Any] = [
+        let device: [String: Any] = [
+            "name": UIDevice.current.modelName,
+            "platform": "ios",
+        ]
+        var body: [String: Any] = [
             "username": args["username"] as? String ?? "",
             "password": args["password"] as? String ?? "",
-            "device": [
-                "name": UIDevice.current.modelName,
-                "platform": "ios",
-            ],
-        ] + (args["code"].flatMap { ["code": $0] } ?? [:])
+            "device": device,
+        ]
+        if let code = args["code"], let codeText = code as? String, !codeText.isEmpty {
+            body["code"] = codeText
+        }
         let result = try await backend.request(.post, path, body: body) as? [String: Any] ?? [:]
         if let token = result["token"] as? String { backend.token = token }
         if let user = result["user"] as? [String: Any] {
@@ -176,10 +178,11 @@ final class AccountService {
     func refreshProfileNow() async throws -> [String: Any] { try await refreshProfile() }
 
     func changePassword(_ args: [String: Any]) async throws -> [String: Any] {
-        try await backend.request(.post, "/api/change-password", body: [
+        let body: [String: Any] = [
             "oldPassword": args["oldPassword"] as? String ?? "",
             "newPassword": args["newPassword"] as? String ?? "",
-        ])
+        ]
+        return try await backend.request(.post, "/api/change-password", body: body) as? [String: Any] ?? [:]
     }
 
     func sync() async throws -> [String: Any] {

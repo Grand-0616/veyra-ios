@@ -347,9 +347,9 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhATsW4fXal1GOFzo1M2qH6v7Bbfd3+7L94ik67F8WCkv
     }
 
     private func prune(keeping state: HotUpdateState) {
-        let keep: Set<String> = [
+        let keep: Set<String> = Set([
             String(state.active), String(state.previous), String(state.pending),
-        ].filter { $0 != "0" }
+        ].filter { $0 != "0" })
         guard let children = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
         for child in children {
             let name = child.lastPathComponent
@@ -626,7 +626,8 @@ enum MiniZip {
                 compressedSize: Int(compressedSize),
                 uncompressedSize: Int(uncompressedSize),
                 dataOffset: dataOffset))
-            offset += 46 + Int(nameLength) + Int(extraLength) + Int(commentLength)
+            let recordLength = 46 + Int(nameLength) + Int(extraLength) + Int(commentLength)
+            offset += recordLength
         }
         return out
     }
@@ -679,11 +680,11 @@ enum MiniZip {
         return Int(b0) | (Int(b1) << 8)
     }
 
-    private static func u32(_ data: Data, _ offset: Int) -> UInt32? {
+    private static func u32(_ data: Data, _ offset: Int) -> Int? {
         guard offset >= 0, offset + 4 <= data.count else { return nil }
-        var value: UInt32 = 0
+        var value = 0
         for i in 0..<4 {
-            value |= UInt32(data[data.startIndex + offset + i]) << (8 * UInt32(i))
+            value |= Int(data[data.startIndex + offset + i]) << (8 * i)
         }
         return value
     }

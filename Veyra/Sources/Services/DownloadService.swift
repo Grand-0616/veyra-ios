@@ -1048,9 +1048,9 @@ final class DownloadService {
         var total: Int64 = 0
         do {
             var buf = Data()
-            for try await chunk in bytes {
-                buf.append(chunk)
-                total += Int64(chunk.count)
+            for try await byte in bytes {
+                buf.append(byte)
+                total += 1
                 if buf.count >= 256 * 1024 {
                     try handle.write(contentsOf: buf)
                     buf.removeAll(keepingCapacity: true)

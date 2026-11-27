@@ -74,7 +74,7 @@ final class DispatchHub {
         case "test-proxy": return try await s.proxy.testProxy()
 
         // —— 账号 / 设备 ——
-        case "account": return s.account.profile()
+        case "account": return s.account.profileSnapshot()
         case "login": return try await s.account.login(args)
         case "register": return try await s.account.register(args)
         case "logout": return try await s.account.logout()
