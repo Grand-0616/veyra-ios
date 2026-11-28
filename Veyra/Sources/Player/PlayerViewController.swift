@@ -859,19 +859,23 @@ final class PlayerViewController: UIViewController {
     }
 
     private func installGestures() {
+        // 手势挂根视图：controlsView 全屏遮罩会拦截 containerView 的点击
         let single = UITapGestureRecognizer(target: self, action: #selector(toggleControls(_:)))
         single.numberOfTapsRequired = 1
-        containerView.addGestureRecognizer(single)
+        single.delegate = self
+        view.addGestureRecognizer(single)
 
         let double = UITapGestureRecognizer(target: self, action: #selector(doubleTapped(_:)))
         double.numberOfTapsRequired = 2
-        containerView.addGestureRecognizer(double)
+        double.delegate = self
+        view.addGestureRecognizer(double)
         single.require(toFail: double)
 
         // 按住加速：按住视频区域 2.5x，松开恢复（对齐主流播放器手感）
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(holdFastForward(_:)))
         hold.minimumPressDuration = 0.35
-        containerView.addGestureRecognizer(hold)
+        hold.delegate = self
+        view.addGestureRecognizer(hold)
     }
 
     @objc private func holdFastForward(_ gesture: UILongPressGestureRecognizer) {
@@ -955,28 +959,24 @@ final class PlayerViewController: UIViewController {
 
         let scroll = UIScrollView(frame: CGRect(x: 0, y: 44, width: view.bounds.width, height: 200 - 44))
         scroll.showsHorizontalScrollIndicator = false
-        let stack = UIStackView()
-        stack.axis = .horizontal
-        stack.spacing = 8
-        stack.frame = CGRect(x: 16, y: 4, width: 0, height: 44)
+        // 手动排版：UIStackView 初始宽 0 时 sizeToFit 不生效
+        let btnW: CGFloat = 48, btnH: CGFloat = 34, gap: CGFloat = 8
         for (idx, ep) in episodes.enumerated() {
             let btn = UIButton(type: .system)
             let isCurrent = idx == currentIndex
             btn.setTitle("\(ep)", for: .normal)
-            btn.setTitleColor(isCurrent ? .black : .white, for: .normal)
+            btn.setTitleColor(isCurrent ? .black : UIColor(white: 1, alpha: 0.9), for: .normal)
             btn.titleLabel?.font = .systemFont(ofSize: 14, weight: isCurrent ? .bold : .medium)
             btn.backgroundColor = isCurrent ? UIColor(white: 1, alpha: 0.92) : UIColor(white: 1, alpha: 0.14)
-            btn.layer.cornerRadius = 8
-            btn.frame = CGRect(x: 0, y: 0, width: 44, height: 44)
+            btn.layer.cornerRadius = btnH / 2   // 胶囊形，与控制栏一致
+            btn.frame = CGRect(x: 16 + CGFloat(idx) * (btnW + gap), y: 8, width: btnW, height: btnH)
             btn.tag = idx
             btn.addTarget(self, action: #selector(pickEpisode(_:)), for: .touchUpInside)
-            stack.addArrangedSubview(btn)
+            scroll.addSubview(btn)
         }
-        stack.sizeToFit()
-        scroll.addSubview(stack)
-        scroll.contentSize = CGSize(width: stack.frame.width + 32, height: 44)
+        scroll.contentSize = CGSize(width: 16 + CGFloat(episodes.count) * (btnW + gap) - gap + 16, height: 200 - 44)
         if currentIndex > 3 {
-            let x = CGFloat(currentIndex - 3) * 52
+            let x = CGFloat(currentIndex - 3) * (btnW + gap)
             scroll.setContentOffset(CGPoint(x: x, y: 0), animated: false)
         }
         panel.addSubview(scroll)
@@ -1071,8 +1071,12 @@ final class PlayerViewController: UIViewController {
 
     @objc private func toggleControls(_ sender: UITapGestureRecognizer) {
         controlsHidden.toggle()
-        UIView.animate(withDuration: 0.22) {
-            self.controlsView.alpha = self.controlsHidden ? 0 : 1
+        if controlsHidden {
+            UIView.animate(withDuration: 0.22, animations: { self.controlsView.alpha = 0 }
+                , completion: { _ in self.controlsView.isHidden = true })
+        } else {
+            controlsView.isHidden = false
+            UIView.animate(withDuration: 0.22) { self.controlsView.alpha = 1 }
         }
         if !controlsHidden { startAutoHide() }
     }
@@ -1121,7 +1125,8 @@ final class PlayerViewController: UIViewController {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.player.timeControlStatus == .playing else { return }
             self.controlsHidden = true
-            UIView.animate(withDuration: 0.22) { self.controlsView.alpha = 0 }
+            UIView.animate(withDuration: 0.22, animations: { self.controlsView.alpha = 0 }
+                , completion: { _ in self.controlsView.isHidden = true })
         }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: work)
@@ -1174,5 +1179,11 @@ extension PlayerViewController: UIGestureRecognizerDelegate {
                            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         // 两个双击手势（左右）需要共存判定位移方向
         true
+    }
+
+    // 点在按钮/滑杆等控件上时不触发显隐菜单，避免误触
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldReceive touch: UITouch) -> Bool {
+        !(touch.view is UIControl)
     }
 }
