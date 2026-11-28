@@ -348,6 +348,11 @@ final class PlayerViewController: UIViewController {
     private let nextButton = UIButton(type: .system)
     private let rateButton = UIButton(type: .system)
     private let closeButton = UIButton(type: .system)
+    private let episodeButton = UIButton(type: .system)
+    /// 选集面板（懒建）：底部浮层 + 横向滚动集号按钮
+    private var episodePanel: UIView?
+    /// 长按快进前的原始倍速
+    private var rateBeforeHold: Float?
     private let loadingIndicator = UIActivityIndicatorView(style: .large)
     private let errorLabel = UILabel()
     private var controlsHidden = false
@@ -707,6 +712,7 @@ final class PlayerViewController: UIViewController {
         closeButton.setTitle("✕", for: .normal)
         closeButton.tintColor = .white
         closeButton.titleLabel?.font = .systemFont(ofSize: 18, weight: .bold)
+        styleRound(closeButton)
         closeButton.frame = CGRect(x: 16, y: safe.top + 8, width: 40, height: 40)
         closeButton.addTarget(self, action: #selector(close(_:)), for: .touchUpInside)
         controlsView.addSubview(closeButton)
@@ -778,13 +784,32 @@ final class PlayerViewController: UIViewController {
         rateButton.addTarget(self, action: #selector(cycleRate(_:)), for: .touchUpInside)
         controlsView.addSubview(rateButton)
 
+        episodeButton.setTitle("选集", for: .normal)
+        styleControl(episodeButton)
+        episodeButton.frame = CGRect(x: view.bounds.width - 130, y: y + 48, width: 110, height: 36)
+        episodeButton.autoresizingMask = [.flexibleLeftMargin]
+        episodeButton.addTarget(self, action: #selector(toggleEpisodePanel(_:)), for: .touchUpInside)
+        controlsView.addSubview(episodeButton)
+
         updateHeader()
     }
 
     private func styleControl(_ button: UIButton) {
         button.tintColor = .white
         button.setTitleColor(.white, for: .normal)
+        button.setTitleColor(UIColor(white: 1, alpha: 0.55), for: .highlighted)
         button.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
+        // 胶囊底：半透玻璃感
+        button.backgroundColor = UIColor(white: 1, alpha: 0.14)
+        button.layer.cornerRadius = 10
+        button.clipsToBounds = true
+    }
+
+    /// 顶栏小按钮（关闭）的圆形底
+    private func styleRound(_ button: UIButton) {
+        button.backgroundColor = UIColor(white: 1, alpha: 0.16)
+        button.layer.cornerRadius = 20
+        button.clipsToBounds = true
     }
 
     private func updateHeader() {
@@ -806,6 +831,142 @@ final class PlayerViewController: UIViewController {
         double.numberOfTapsRequired = 2
         containerView.addGestureRecognizer(double)
         single.require(toFail: double)
+
+        // 按住加速：按住视频区域 2.5x，松开恢复（对齐主流播放器手感）
+        let hold = UILongPressGestureRecognizer(target: self, action: #selector(holdFastForward(_:)))
+        hold.minimumPressDuration = 0.35
+        containerView.addGestureRecognizer(hold)
+    }
+
+    @objc private func holdFastForward(_ gesture: UILongPressGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            guard player.timeControlStatus == .playing else { return }
+            rateBeforeHold = currentRate
+            currentRate = 2.5
+            player.rate = 2.5
+            showHoldHint()
+        case .ended, .cancelled, .failed:
+            guard let restore = rateBeforeHold else { return }
+            rateBeforeHold = nil
+            currentRate = restore
+            player.rate = restore
+            hideHoldHint()
+        default:
+            break
+        }
+    }
+
+    private var holdHintLabel: UILabel?
+
+    private func showHoldHint() {
+        if holdHintLabel == nil {
+            let label = UILabel()
+            label.textColor = .white
+            label.font = .systemFont(ofSize: 15, weight: .bold)
+            label.textAlignment = .center
+            label.backgroundColor = UIColor.black.withAlphaComponent(0.45)
+            label.layer.cornerRadius = 8
+            label.clipsToBounds = true
+            view.addSubview(label)
+            holdHintLabel = label
+        }
+        guard let hint = holdHintLabel else { return }
+        hint.text = "  ⏩ \(trimRate(player.rate))x 快进中  "
+        hint.sizeToFit()
+        hint.center = CGPoint(x: view.bounds.midX, y: view.bounds.maxY - 140)
+        hint.alpha = 1
+        UIView.animate(withDuration: 0.4, delay: 1.2, options: [.allowUserInteraction], animations: { hint.alpha = 0.25 })
+    }
+
+    private func hideHoldHint() {
+        holdHintLabel?.removeFromSuperview()
+        holdHintLabel = nil
+    }
+
+    // MARK: 选集面板
+
+    @objc private func toggleEpisodePanel(_ sender: UIButton) {
+        if episodePanel != nil {
+            closeEpisodePanel()
+            startAutoHide()
+        } else {
+            openEpisodePanel()
+        }
+    }
+
+    private func openEpisodePanel() {
+        let panel = UIView(frame: CGRect(x: 0, y: view.bounds.height, width: view.bounds.width, height: 200))
+        panel.backgroundColor = UIColor.black.withAlphaComponent(0.72)
+        panel.layer.cornerRadius = 16
+        panel.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        panel.clipsToBounds = true
+
+        let title = UILabel()
+        title.text = "选集 · 共 \(episodes.count) 集"
+        title.textColor = UIColor(white: 1, alpha: 0.85)
+        title.font = .systemFont(ofSize: 14, weight: .semibold)
+        title.frame = CGRect(x: 16, y: 12, width: view.bounds.width - 120, height: 20)
+        panel.addSubview(title)
+
+        let done = UIButton(type: .system)
+        done.setTitle("收起", for: .normal)
+        done.setTitleColor(UIColor(white: 1, alpha: 0.7), for: .normal)
+        done.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
+        done.frame = CGRect(x: view.bounds.width - 72, y: 8, width: 56, height: 28)
+        done.addTarget(self, action: #selector(closeEpisodePanel), for: .touchUpInside)
+        panel.addSubview(done)
+
+        let scroll = UIScrollView(frame: CGRect(x: 0, y: 44, width: view.bounds.width, height: 200 - 44))
+        scroll.showsHorizontalScrollIndicator = false
+        let stack = UIStackView()
+        stack.axis = .horizontal
+        stack.spacing = 8
+        stack.frame = CGRect(x: 16, y: 4, width: 0, height: 44)
+        for (idx, ep) in episodes.enumerated() {
+            let btn = UIButton(type: .system)
+            let isCurrent = idx == currentIndex
+            btn.setTitle("\(ep)", for: .normal)
+            btn.setTitleColor(isCurrent ? .black : .white, for: .normal)
+            btn.titleLabel?.font = .systemFont(ofSize: 14, weight: isCurrent ? .bold : .medium)
+            btn.backgroundColor = isCurrent ? UIColor(white: 1, alpha: 0.92) : UIColor(white: 1, alpha: 0.14)
+            btn.layer.cornerRadius = 8
+            btn.frame = CGRect(x: 0, y: 0, width: 44, height: 44)
+            btn.tag = idx
+            btn.addTarget(self, action: #selector(pickEpisode(_:)), for: .touchUpInside)
+            stack.addArrangedSubview(btn)
+        }
+        stack.sizeToFit()
+        scroll.addSubview(stack)
+        scroll.contentSize = CGSize(width: stack.frame.width + 32, height: 44)
+        if currentIndex > 3 {
+            let x = CGFloat(currentIndex - 3) * 52
+            scroll.setContentOffset(CGPoint(x: x, y: 0), animated: false)
+        }
+        panel.addSubview(scroll)
+        view.addSubview(panel)
+        episodePanel = panel
+        UIView.animate(withDuration: 0.25) {
+            panel.frame.origin.y = self.view.bounds.height - 200
+        }
+    }
+
+    @objc private func closeEpisodePanel() {
+        guard let panel = episodePanel else { return }
+        episodePanel = nil
+        UIView.animate(withDuration: 0.22, animations: {
+            panel.frame.origin.y = self.view.bounds.height
+        }, completion: { _ in panel.removeFromSuperview() })
+    }
+
+    @objc private func pickEpisode(_ sender: UIButton) {
+        let idx = sender.tag
+        guard episodes.indices.contains(idx), idx != currentIndex else { closeEpisodePanel(); return }
+        let ep = episodes[idx]
+        closeEpisodePanel()
+        jumpToEpisode(ep)
+        updateHeader()
+        flashHint("第 \(ep) 集")
     }
 
     // MARK: 控件事件
