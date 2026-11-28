@@ -346,6 +346,8 @@ final class PlayerViewController: UIViewController {
     private let durationLabel = UILabel()
     private let prevButton = UIButton(type: .system)
     private let nextButton = UIButton(type: .system)
+    private let rewindButton = UIButton(type: .system)
+    private let forwardButton = UIButton(type: .system)
     private let rateButton = UIButton(type: .system)
     private let closeButton = UIButton(type: .system)
     private let episodeButton = UIButton(type: .system)
@@ -731,7 +733,7 @@ final class PlayerViewController: UIViewController {
         controlsView.addSubview(episodeLabel)
 
         // 底部控制条
-        let bottomY = view.bounds.height - safe.bottom - 100
+        let bottomY = view.bounds.height - safe.bottom - 150
         var y = bottomY
         slider.minimumValue = 0
         slider.maximumValue = 1
@@ -758,36 +760,70 @@ final class PlayerViewController: UIViewController {
         controlsView.addSubview(durationLabel)
 
         y += 24
-        prevButton.setTitle("⏮ 上一集", for: .normal)
+        // 主控制行：[⏮上一集] [⏪10] [播放] [10⏩] [下一集⏭] — 均分对称
+        let w = view.bounds.width
+        let rowH: CGFloat = 44
+        let btnW: CGFloat = 76
+        let playW: CGFloat = 64
+        let total = btnW * 2 + playW + btnW * 2 + 8 * 4
+        let startX = max(8, (w - total) / 2)
+
+        prevButton.setTitle("⏮\n上一集", for: .normal)
         styleControl(prevButton)
-        prevButton.frame = CGRect(x: 20, y: y, width: 110, height: 44)
+        prevButton.titleLabel?.numberOfLines = 2
+        prevButton.titleLabel?.textAlignment = .center
+        prevButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+        prevButton.frame = CGRect(x: startX, y: y, width: btnW, height: rowH)
         prevButton.addTarget(self, action: #selector(prevEpisode(_:)), for: .touchUpInside)
         controlsView.addSubview(prevButton)
+
+        rewindButton.setTitle("⏪\n10秒", for: .normal)
+        styleControl(rewindButton)
+        rewindButton.titleLabel?.numberOfLines = 2
+        rewindButton.titleLabel?.textAlignment = .center
+        rewindButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+        rewindButton.frame = CGRect(x: startX + btnW + 8, y: y, width: btnW, height: rowH)
+        rewindButton.addTarget(self, action: #selector(rewind10(_:)), for: .touchUpInside)
+        controlsView.addSubview(rewindButton)
 
         playButton.setTitle("⏸", for: .normal)
         styleControl(playButton)
         playButton.setTitle("▶︎", for: .selected)
-        playButton.frame = CGRect(x: (view.bounds.width - 60) / 2, y: y, width: 60, height: 44)
+        playButton.titleLabel?.font = .systemFont(ofSize: 22, weight: .bold)
+        playButton.frame = CGRect(x: startX + (btnW + 8) * 2, y: y, width: playW, height: rowH)
         playButton.addTarget(self, action: #selector(togglePlay(_:)), for: .touchUpInside)
         controlsView.addSubview(playButton)
 
-        nextButton.setTitle("下一集 ⏭", for: .normal)
+        forwardButton.setTitle("10秒\n⏩", for: .normal)
+        styleControl(forwardButton)
+        forwardButton.titleLabel?.numberOfLines = 2
+        forwardButton.titleLabel?.textAlignment = .center
+        forwardButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+        forwardButton.frame = CGRect(x: startX + (btnW + 8) * 2 + playW + 8, y: y, width: btnW, height: rowH)
+        forwardButton.addTarget(self, action: #selector(forward10(_:)), for: .touchUpInside)
+        controlsView.addSubview(forwardButton)
+
+        nextButton.setTitle("下一集\n⏭", for: .normal)
         styleControl(nextButton)
-        nextButton.frame = CGRect(x: view.bounds.width - 130, y: y, width: 110, height: 44)
-        nextButton.autoresizingMask = [.flexibleLeftMargin]
+        nextButton.titleLabel?.numberOfLines = 2
+        nextButton.titleLabel?.textAlignment = .center
+        nextButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+        nextButton.frame = CGRect(x: startX + (btnW + 8) * 2 + playW + 8 + btnW + 8, y: y, width: btnW, height: rowH)
         nextButton.addTarget(self, action: #selector(nextEpisode(_:)), for: .touchUpInside)
         controlsView.addSubview(nextButton)
 
+        // 副控制行：倍速 | 选集 居中
+        let subY = y + rowH + 10
+        let subW: CGFloat = 120
         rateButton.setTitle("倍速 1.0x", for: .normal)
         styleControl(rateButton)
-        rateButton.frame = CGRect(x: 20, y: y + 48, width: 110, height: 36)
+        rateButton.frame = CGRect(x: (w - subW * 2 - 10) / 2, y: subY, width: subW, height: 36)
         rateButton.addTarget(self, action: #selector(cycleRate(_:)), for: .touchUpInside)
         controlsView.addSubview(rateButton)
 
         episodeButton.setTitle("选集", for: .normal)
         styleControl(episodeButton)
-        episodeButton.frame = CGRect(x: view.bounds.width - 130, y: y + 48, width: 110, height: 36)
-        episodeButton.autoresizingMask = [.flexibleLeftMargin]
+        episodeButton.frame = CGRect(x: (w - subW * 2 - 10) / 2 + subW + 10, y: subY, width: subW, height: 36)
         episodeButton.addTarget(self, action: #selector(toggleEpisodePanel(_:)), for: .touchUpInside)
         controlsView.addSubview(episodeButton)
 
@@ -1001,6 +1037,8 @@ final class PlayerViewController: UIViewController {
 
     @objc private func prevEpisode(_ sender: UIButton) { goPrevEpisode(); startAutoHide() }
     @objc private func nextEpisode(_ sender: UIButton) { goNextEpisode(); startAutoHide() }
+    @objc private func rewind10(_ sender: UIButton) { seekBy(-10); flashHint("« 10s"); startAutoHide() }
+    @objc private func forward10(_ sender: UIButton) { seekBy(10); flashHint("10s »"); startAutoHide() }
 
     @objc private func cycleRate(_ sender: UIButton) {
         guard let idx = rateOptions.firstIndex(of: currentRate) else { return }
@@ -1114,18 +1152,21 @@ final class PlayerViewController: UIViewController {
         closeButton.frame.origin.y = safe.top + 8
         titleLabel.frame.origin.y = safe.top + 10
         episodeLabel.frame.origin.y = safe.top + 32
-        let bottom = view.bounds.height - safe.bottom - 100
+        let bottom = view.bounds.height - safe.bottom - 150
         slider.frame.origin.y = bottom
         let row = bottom + 36
         currentTimeLabel.frame.origin.y = row
         durationLabel.frame.origin.y = row
         let row2 = row + 24
         prevButton.frame.origin.y = row2
+        rewindButton.frame.origin.y = row2
         playButton.frame.origin.y = row2
-        playButton.frame.origin.x = (view.bounds.width - playButton.bounds.width) / 2
+        forwardButton.frame.origin.y = row2
         nextButton.frame.origin.y = row2
-        rateButton.frame.origin.y = row2 + 48
+        rateButton.frame.origin.y = row2 + rowH + 10
+        episodeButton.frame.origin.y = row2 + rowH + 10
     }
+    private var rowH: CGFloat { 44 }
 }
 
 extension PlayerViewController: UIGestureRecognizerDelegate {
