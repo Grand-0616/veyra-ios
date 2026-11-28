@@ -19,6 +19,8 @@ final class ContentService {
     // MARK: - 常量
 
     private static let publicSource = "hongguo"
+    /// 公开源四个热播榜 id（前端「剧场/漫剧」tab 的 categoryIds；后端 /rank/<board> 页面）
+    private static let rankBoards: Set<String> = ["hot-drama", "hot-real-drama", "hot-comic-drama", "hot-ai-drama"]
     private static let privateSource = "huangguo"
     /// 与安卓 SP("content-access") 对齐
     private static let adultKey = "content-access.adult-confirmed"
@@ -339,8 +341,16 @@ final class ContentService {
         if currentSource() == Self.publicSource {
             let key = "hongguo:category:\(id):\(page)"
             return try await withCacheFallback(key: key) {
-                // short/comic 走 type，其余按题材 slug
-                let typeParam = (id == "short" || id == "comic") ? "type=\(id)" : "slug=\(id.urlEncoded)"
+                // short/comic 走 type；四个热播榜（剧场/漫剧 tab）走 id=/rank/<board>；
+                // 其余按题材 slug
+                let typeParam: String
+                if Self.rankBoards.contains(id) {
+                    typeParam = "id=\(id)"
+                } else if id == "short" || id == "comic" {
+                    typeParam = "type=\(id)"
+                } else {
+                    typeParam = "slug=\(id.urlEncoded)"
+                }
                 var data = try await self.fetchJSON("/api/web/hongguo/category?\(typeParam)&page=\(page)")
                 data = self.fillCards(in: data, keys: ["items"])
                 return data

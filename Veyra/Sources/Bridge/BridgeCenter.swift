@@ -14,11 +14,20 @@ final class BridgeCenter: NSObject, WKScriptMessageHandler {
         self.host = host
         super.init()
         self.dispatch = DispatchHub(bridge: self)
-        // 播放器关闭 → 前端 hgResume（__bingeSync 等）恢复首页/刷剧层（修返回白屏）
+        // 播放器关闭 → 恢复前端状态（修返回白屏）：
+        // 刷剧形态下（全屏播放器关闭=没有画面垫底，海报会永久盖住首页）直接退出刷剧；
+        // 普通播放则照常 hgResume（__bingeSync/刷新进度）。
         NotificationCenter.default.addObserver(
             forName: .veyraPlayerDidClose, object: nil, queue: .main
         ) { [weak self] _ in
-            self?.evaluate("window.hgResume && window.hgResume()")
+            self?.evaluate("""
+            (function () {
+              var inBinge = document.body.classList.contains('binge')
+                || (document.getElementById('app') || {classList:{contains:function(){return false}}}).classList.contains('binge');
+              if (inBinge && typeof window.exitBingeMode === 'function') { window.exitBingeMode(); return; }
+              if (typeof window.hgResume === 'function') window.hgResume();
+            })();
+            """)
         }
     }
 
