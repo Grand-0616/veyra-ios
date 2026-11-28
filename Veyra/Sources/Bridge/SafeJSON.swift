@@ -11,11 +11,11 @@ import Foundation
 enum SafeJSON {
     static func data(withJSONObject obj: Any,
                      options: JSONSerialization.WritingOptions = []) -> Data? {
-        veyra_jsonData(obj, options.rawValue) as Data?
+        veyra_jsonData(obj, options)
     }
 
     static func object(with data: Data,
                        options: JSONSerialization.ReadingOptions = []) -> Any? {
-        veyra_jsonObject(data as NSData, options.rawValue)
+        veyra_jsonObject(data, options)
     }
 }
