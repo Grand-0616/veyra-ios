@@ -33,7 +33,8 @@ final class SystemService {
         let window = UIApplication.shared.connectedScenes
             .compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
         guard let window else { return 20 }
-        return Double(window.safeAreaInsets.top / window.screen.scale)
+        // safeAreaInsets 单位就是 point（= 安卓 dp），不做 scale 换算。
+        return Double(window.safeAreaInsets.top)
     }
 
     /// [bottomDp, leftDp]
@@ -41,9 +42,10 @@ final class SystemService {
         let window = UIApplication.shared.connectedScenes
             .compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
         guard let window else { return [0, 0] }
+        // safeAreaInsets 单位就是 point（= 安卓 dp），不做 scale 换算。
         return [
-            Double(window.safeAreaInsets.bottom / window.screen.scale),
-            Double(window.safeAreaInsets.left / window.screen.scale),
+            Double(window.safeAreaInsets.bottom),
+            Double(window.safeAreaInsets.left),
         ]
     }
 
@@ -128,12 +130,14 @@ final class NetworkServiceProxy {
     private let connection: NWConnection
     var onResult: ((Bool) -> Void)?
     private var timer: DispatchWorkItem?
+    private let timeout: TimeInterval
 
     static func tcpTest(host: String, port: Int, timeout: TimeInterval) -> NetworkServiceProxy {
         NetworkServiceProxy(host: host, port: port, timeout: timeout)
     }
 
     private init(host: String, port: Int, timeout: TimeInterval) {
+        self.timeout = timeout
         connection = NWConnection(
             host: NWEndpoint.Host(host),
             port: NWEndpoint.Port(rawValue: UInt16(clamping: port)) ?? 80,
@@ -152,9 +156,10 @@ final class NetworkServiceProxy {
                 break
             }
         }
+        // 使用调用方传入的 timeout 参数（替换原硬编码 6s）。
         let work = DispatchWorkItem { [weak self] in self?.finish(false) }
         timer = work
-        queue.asyncAfter(deadline: .now() + 6, execute: work)
+        queue.asyncAfter(deadline: .now() + timeout, execute: work)
         connection.start(queue: queue)
     }
 

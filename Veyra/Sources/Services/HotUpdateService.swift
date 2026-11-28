@@ -279,10 +279,16 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhATsW4fXal1GOFzo1M2qH6v7Bbfd3+7L94ik67F8WCkv
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
 
         let entries = try MiniZip.entries(archive)
+        // 512 条目上限（maxEntries）：解析出 central directory 后立刻校验，写盘前拦截。
+        guard entries.count <= Self.maxEntries else {
+            throw BridgeError("资源包条目数超出限制（\(entries.count) > \(Self.maxEntries)）")
+        }
         var seenNames = Set<String>()
         var totalBytes = 0
         var hasUi = false
         for entry in entries {
+            // 目录条目（以 / 结尾）跳过而非报错：内容条目会自行 createDirectory。
+            if entry.name.hasSuffix("/") { continue }
             guard Self.isAllowedEntry(entry.name) else {
                 throw BridgeError("资源包包含不允许的条目：\(entry.name)")
             }
@@ -408,7 +414,7 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhATsW4fXal1GOFzo1M2qH6v7Bbfd3+7L94ik67F8WCkv
             blocked: Self.asInt(obj["blocked"]) ?? 0)
     }
 
-    /// 原子写：tmp + rename。
+    /// 原子写：tmp + 替换目标（消除 remove→move 之间目标缺失的空窗）。
     private func writeState(_ state: HotUpdateState) {
         let obj: [String: Any] = [
             "active": state.active, "pending": state.pending, "trial": state.trial,
@@ -416,9 +422,24 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhATsW4fXal1GOFzo1M2qH6v7Bbfd3+7L94ik67F8WCkv
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
         let tmp = root.appendingPathComponent("state.json.tmp")
-        try? data.write(to: tmp)
-        try? fm.removeItem(at: stateURL())
-        try? fm.moveItem(at: tmp, to: stateURL())
+        do {
+            try data.write(to: tmp)
+            if fm.fileExists(atPath: stateURL().path) {
+                // 已有目标：replaceItemAt 原子替换（无先删后挪的空窗）。
+                do {
+                    _ = try fm.replaceItemAt(stateURL(), withItemAt: tmp)
+                } catch {
+                    // replaceItemAt 不可用时回退 remove+move；失败打日志，不静默吞错。
+                    NSLog("[HotUpdate] state.json replaceItemAt 失败，回退 move：\(error)")
+                    try fm.removeItem(at: stateURL())
+                    try fm.moveItem(at: tmp, to: stateURL())
+                }
+            } else {
+                try fm.moveItem(at: tmp, to: stateURL())
+            }
+        } catch {
+            NSLog("[HotUpdate] state.json 写入失败：\(error)")
+        }
     }
 
     private func revisionDir(_ revision: Int) -> URL {
@@ -523,7 +544,28 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhATsW4fXal1GOFzo1M2qH6v7Bbfd3+7L94ik67F8WCkv
     // MARK: - 下载
 
     /// 仅 https、手动跟随 ≤6 次 302、UA 照 Android。网络错误抛 URLError 由调用方降级。
+    /// 下载前先用 `Range: bytes=0-0` 探测总长度（Content-Range 或 Content-Length），
+    /// 超限直接拒绝，避免整包拉回内存后才做大小校验（data(for:) 无流式计量时的轻量方案）。
     private static func download(_ url: URL, maxBytes: Int) async throws -> Data {
+        var probe = URLRequest(url: url)
+        probe.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        probe.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        probe.timeoutInterval = 15
+        if let (_, probeResponse) = try? await transferSession.data(for: probe),
+           let probeHTTP = probeResponse as? HTTPURLResponse,
+           (200..<300).contains(probeHTTP.statusCode) {
+            var total = Int(probeHTTP.expectedContentLength)
+            if total < 0,
+               let range = probeHTTP.value(forHTTPHeaderField: "Content-Range"),
+               let totalText = range.split(separator: "/").last,
+               let parsed = Int(totalText) {
+                // Content-Range 形如 "bytes 0-0/12345"。
+                total = parsed
+            }
+            if total > maxBytes {
+                throw BridgeError("下载内容超出大小限制（\(total) 字节）")
+            }
+        }
         var request = URLRequest(url: url)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = 15
@@ -564,6 +606,15 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhATsW4fXal1GOFzo1M2qH6v7Bbfd3+7L94ik67F8WCkv
             } else {
                 completionHandler(nil)
             }
+        }
+
+        /// 任务结束（成功或失败）时清理 hops 记录，防止 taskIdentifier 复用后计数残留。
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            didCompleteWithError error: Error?) {
+            lock.lock()
+            hops.removeValue(forKey: task.taskIdentifier)
+            lock.unlock()
         }
     }
 
@@ -632,9 +683,17 @@ enum MiniZip {
         return out
     }
 
+    /// 单条目解压上限：与 HotUpdateService.maxExtractBytes（25MB）对齐。
+    static let maxDecompressedBytes = 25 * 1024 * 1024
+
     static func extract(_ data: Data, entry: Entry) throws -> Data {
         let start = entry.dataOffset
         guard start + entry.compressedSize <= data.count else { throw ZipError.corrupt("条目数据越界") }
+        // 分配前先按声明值校验：防御 zip 炸弹（声明大小超限时直接抛错，
+        // 不按声明值预分配大块内存后才在解压阶段失败）。
+        guard entry.uncompressedSize >= 0, entry.uncompressedSize <= maxDecompressedBytes else {
+            throw ZipError.corrupt("条目解压大小超出限制（\(entry.uncompressedSize) 字节）")
+        }
         let raw = data.subdata(in: start..<(start + entry.compressedSize))
         if entry.method == 0 { return raw }
         guard entry.method == 8 else { throw ZipError.corrupt("不支持的压缩方法 \(entry.method)") }
@@ -643,6 +702,10 @@ enum MiniZip {
 
     /// Compression framework：COMPRESSION_ZLIB 即 raw DEFLATE（RFC1951）。
     static func inflate(_ source: Data, expected: Int) throws -> Data {
+        // 声明值先校验再分配：expected 超限（或负数）直接拒绝，杜绝按声明值大块分配。
+        guard expected >= 0, expected <= maxDecompressedBytes else {
+            throw ZipError.corrupt("解压大小声明超出限制（\(expected) 字节）")
+        }
         let capacity = expected > 0 ? expected : 262_144
         var destination = Data(count: capacity)
         let decoded = destination.withUnsafeMutableBytes { dstPtr -> Int in

@@ -6,6 +6,8 @@ import WebKit
 final class DispatchHub {
     private unowned let bridge: BridgeCenter
     let services: HostServices
+    /// 安卓线程池背压等价：最多 8 个并发请求，超出的排队等待。
+    private let gate = DispatchGate(maxConcurrent: 8)
 
     init(bridge: BridgeCenter) {
         self.bridge = bridge
@@ -15,13 +17,14 @@ final class DispatchHub {
     func submit(requestId: String, action: String, argsText: String) {
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
+            await self.gate.acquire()
+            defer { self.gate.release() }
             do {
-                var args: [String: Any] = [:]
-                if let data = argsText.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    args = obj
+                guard let data = argsText.data(using: .utf8),
+                      let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    throw BridgeError("参数解析失败")
                 }
-                let result = try await self.handle(action: action, args: args)
+                let result = try await self.handle(action: action, args: obj)
                 self.bridge.resolve(requestId: requestId, result: result)
             } catch let error as BridgeError {
                 self.bridge.reject(requestId: requestId, message: error.message)
@@ -174,4 +177,40 @@ final class DispatchHub {
 struct BridgeError: Error {
     let message: String
     init(_ message: String) { self.message = message }
+}
+
+/// 异步计数信号量：模拟安卓固定线程池的并发上限 + FIFO 排队。
+final class DispatchGate {
+    private let max: Int
+    private var running = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private let lock = NSLock()
+
+    init(maxConcurrent: Int) { self.max = max(1, maxConcurrent) }
+
+    func acquire() async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            if running < max {
+                running += 1
+                lock.unlock()
+                cont.resume()
+            } else {
+                waiters.append(cont)
+                lock.unlock()
+            }
+        }
+    }
+
+    func release() {
+        lock.lock()
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            lock.unlock()
+            next.resume() // 配额原封不动传给下一个等待者
+        } else {
+            running -= 1
+            lock.unlock()
+        }
+    }
 }

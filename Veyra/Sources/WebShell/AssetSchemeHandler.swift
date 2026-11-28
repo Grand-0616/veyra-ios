@@ -5,19 +5,19 @@ import WebKit
 /// 等价于 Android 的 WebViewAssetLoader + HotUpdateManager(/assets/)。
 final class AssetSchemeHandler: NSObject, WKURLSchemeHandler {
     private weak var bridge: BridgeCenter?
-    private var pendingTasks = [Int: WKURLSchemeTask]()
+    private var pendingTasks = [ObjectIdentifier: WKURLSchemeTask]()
 
     init(bridge: BridgeCenter) {
         self.bridge = bridge
     }
 
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
-        pendingTasks[ObjectIdentifier(task).hashValue] = task
+        pendingTasks[ObjectIdentifier(task)] = task
         Task.detached(priority: .userInitiated) { [weak self, weak task] in
             guard let self, let task else { return }
             let response = self.serve(url: task.request.url)
             await MainActor.run {
-                guard self.pendingTasks.removeValue(forKey: ObjectIdentifier(task).hashValue) != nil else { return }
+                guard self.pendingTasks.removeValue(forKey: ObjectIdentifier(task)) != nil else { return }
                 switch response {
                 case .success(let (mime, data)):
                     guard let url = task.request.url else { return }
@@ -32,7 +32,7 @@ final class AssetSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
-        pendingTasks.removeValue(forKey: ObjectIdentifier(urlSchemeTask).hashValue)
+        pendingTasks.removeValue(forKey: ObjectIdentifier(urlSchemeTask))
     }
 
     private enum ServeResult {

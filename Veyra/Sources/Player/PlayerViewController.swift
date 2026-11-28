@@ -4,6 +4,11 @@ import AVKit
 
 // MARK: - HeaderAssetLoader（自定义 scheme veyra-load:// + AVAssetResourceLoaderDelegate）
 
+extension Notification.Name {
+    /// HeaderAssetLoader 注册表被整体重置（本会话伪 URL 全部失效）
+    static let veyraLoaderDidReset = Notification.Name("veyraLoaderDidReset")
+}
+
 /// 带 Referer/UA/Authorization 头的 URL 播放方案：
 /// 1. 把真实 URL+headers 注册进静态表，得到 veyra-load://<token> 伪 URL；
 /// 2. AVAssetResourceLoaderDelegate 拦截所有加载请求（manifest/分片/密钥/Range 数据），
@@ -18,6 +23,8 @@ enum HeaderAssetLoader {
     private static var manifestCache: [String: Data] = [:]
     /// 序列号；防 token 猜测
     private static var counter = 0
+    /// 本播放会话注册过的 token（close() 时批量注销，防注册表无界增长）
+    private static var sessionTokens: Set<String> = []
 
     /// 注册真实 URL 与请求头，返回可交给 AVPlayer 的伪 URL。
     static func register(url: URL, headers: [String: String]) -> URL {
@@ -25,8 +32,23 @@ enum HeaderAssetLoader {
         counter += 1
         let token = "\(counter)-\(UUID().uuidString.prefix(8))"
         registry[token] = (url, headers)
+        sessionTokens.insert(token)
         lock.unlock()
         return URL(string: "\(scheme)://\(token)")!
+    }
+
+    /// 播放会话结束：批量注销本会话注册的全部伪 URL 与清单缓存。
+    /// 广播 veyraLoaderDidReset，让 PlayerService 清掉引用了伪 URL 的预热缓存。
+    static func close() {
+        lock.lock()
+        let tokens = sessionTokens
+        sessionTokens.removeAll()
+        for token in tokens {
+            registry.removeValue(forKey: token)
+            manifestCache.removeValue(forKey: token)
+        }
+        lock.unlock()
+        NotificationCenter.default.post(name: .veyraLoaderDidReset, object: nil)
     }
 
     static func lookup(_ token: String) -> (url: URL, headers: [String: String])? {
@@ -58,6 +80,9 @@ enum HeaderAssetLoader {
     final class Loader: NSObject, AVAssetResourceLoaderDelegate {
         static let shared = Loader()
         static let queue = DispatchQueue(label: "veyra.resource-loader")
+        /// 在途请求表：loadingRequest → LoaderTask（didCancel 时取消底层网络任务）
+        private let inflightLock = NSLock()
+        private var inflight: [ObjectIdentifier: LoaderTask] = [:]
 
         func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
                             shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
@@ -76,6 +101,9 @@ enum HeaderAssetLoader {
                 return true
             }
             let task = LoaderTask(entry: entry, token: token, request: loadingRequest)
+            inflightLock.lock()
+            inflight[ObjectIdentifier(loadingRequest)] = task
+            inflightLock.unlock()
             task.start()
             return true
         }
@@ -85,7 +113,18 @@ enum HeaderAssetLoader {
 
         func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
                             didCancel loadingRequest: AVAssetResourceLoadingRequest) {
-            // 播放器放弃的请求：交给 URLSession 自动完成/取消即可
+            // 播放器放弃的请求：取消底层 URLSession 任务并结束 loadingRequest，防止悬挂占用
+            inflightLock.lock()
+            let task = inflight.removeValue(forKey: ObjectIdentifier(loadingRequest))
+            inflightLock.unlock()
+            task?.cancel()
+        }
+
+        /// 请求正常完成后移出在途表（回调路径调用）
+        func untrack(_ loadingRequest: AVAssetResourceLoadingRequest) {
+            inflightLock.lock()
+            inflight.removeValue(forKey: ObjectIdentifier(loadingRequest))
+            inflightLock.unlock()
         }
     }
 
@@ -95,12 +134,32 @@ enum HeaderAssetLoader {
         let token: String
         let request: AVAssetResourceLoadingRequest
         private var urlTask: URLSessionDataTask?
+        /// 请求是否已结束（防 didCancel 与网络回调双 finishLoading）
+        private var finished = false
+        private let stateLock = NSLock()
 
         init(entry: (url: URL, headers: [String: String]), token: String,
              request: AVAssetResourceLoadingRequest) {
             self.entry = entry
             self.token = token
             self.request = request
+        }
+
+        /// 播放器放弃该请求（didCancel）：取消网络任务并结束 loadingRequest。
+        func cancel() {
+            urlTask?.cancel()
+            stateLock.lock()
+            let already = finished
+            finished = true
+            stateLock.unlock()
+            if !already { request.finishLoading() }
+        }
+
+        /// 解析 Content-Range（"bytes a-b/total"）取真实总长；非法返回 nil。
+        static func totalBytesFromContentRange(_ value: String) -> Int64? {
+            guard let slash = value.lastIndex(of: "/") else { return nil }
+            let total = value[value.index(after: slash)...].trimmingCharacters(in: .whitespaces)
+            return Int64(total)
         }
 
         func start() {
@@ -119,6 +178,14 @@ enum HeaderAssetLoader {
             }
             urlTask = URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
                 guard let self else { return }
+                Loader.shared.untrack(self.request)
+                self.stateLock.lock()
+                if self.finished {
+                    self.stateLock.unlock()
+                    return
+                }
+                self.finished = true
+                self.stateLock.unlock()
                 if let error {
                     self.request.finishLoading(with: error)
                     return
@@ -145,9 +212,20 @@ enum HeaderAssetLoader {
                 // mp4 / 分片 / 密钥：直接回填数据
                 if let info = self.request.contentInformationRequest {
                     info.contentType = AVFileType.mp4.rawValue
-                    let total = http.expectedContentLength > 0 ? http.expectedContentLength : Int64(data.count)
-                    info.contentLength = total
-                    info.isByteRangeAccessSupported = (http.statusCode == 206)
+                    if http.statusCode == 206 {
+                        // 206：Content-Range "bytes a-b/total" 才是真总长（expectedContentLength 只是区间长度）
+                        if let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
+                           let total = Self.totalBytesFromContentRange(rangeHeader) {
+                            info.contentLength = total
+                            info.isByteRangeAccessSupported = true
+                        } else {
+                            info.contentLength = Int64(data.count)
+                            info.isByteRangeAccessSupported = false
+                        }
+                    } else {
+                        info.contentLength = http.expectedContentLength > 0 ? http.expectedContentLength : Int64(data.count)
+                        info.isByteRangeAccessSupported = false
+                    }
                 }
                 // 200 且带 Range：可能整段回来了，按 offset 裁剪
                 var payload = data
@@ -208,7 +286,8 @@ enum HeaderAssetLoader {
         } else if uri.hasPrefix("/") {
             absolute = URL(string: "\(base.scheme ?? "https")://\(base.host ?? "")\(uri)") ?? base
         } else {
-            absolute = base.appendingPathComponent(uri)
+            // 相对路径：按 RFC 3986 相对解析（appendingPathComponent 会错误编码 query/特殊字符）
+            absolute = URL(string: uri, relativeTo: base) ?? base
         }
         // 子资源单独注册（带上与父一致的 headers）
         let headers = lookup(token)?.headers ?? [:]
@@ -245,6 +324,8 @@ final class PlayerViewController: UIViewController {
     private var pendingItems: [Int: PlayableEpisode] = [:]  // 已建好的后续集
     private var itemLoaded = false
     private var nextSeriesIndex: Int          // queue 中的片下标（刷剧换片用）
+    /// 换集代数：自增作废在途的 resolver 异步回调（换集竞态保护）
+    private var currentGeneration = 0
 
     // 进度
     private var lastSaveTime: Double = 0
@@ -290,18 +371,40 @@ final class PlayerViewController: UIViewController {
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
-    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .portrait }
+    // iPhone 竖屏为主；iPad（project.yml 已放开四方向）跟随设备旋转
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .allButUpsideDown }
 
     // MARK: 生命周期
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
+        configureAudioSession()
         buildPlayer()
         buildUI()
         installGestures()
         loadCurrentEpisode()
         startAutoHide()
+    }
+
+    /// 后台音频 + 中断恢复（project.yml UIBackgroundModes: audio）：
+    /// 播放前激活 .playback 会话；来电/闹钟等中断结束且可恢复时继续播放。
+    private func configureAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .moviePlayback)
+        try? session.setActive(true)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(audioSessionInterrupted(_:)),
+            name: AVAudioSession.interruptionNotification, object: nil)
+    }
+
+    @objc private func audioSessionInterrupted(_ note: Notification) {
+        guard let info = note.userInfo,
+              let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              AVAudioSession.InterruptionType(rawValue: typeRaw) == .ended,
+              let optRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt,
+              AVAudioSession.InterruptionOptions(rawValue: optRaw).contains(.shouldResume) else { return }
+        player?.play()
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -321,12 +424,22 @@ final class PlayerViewController: UIViewController {
 
     // MARK: 对外控制（BingeService 转发）
 
+    /// 换集统一收口：失效旧 item 的 KVO 观察（防 statusObservers 泄漏）、
+    /// 作废在途回调（generation 自增）、清进度保存节流（跨集秒数错位）。
+    private func beginEpisodeSwitch() {
+        currentGeneration += 1
+        statusObservers.forEach { $0.invalidate() }
+        statusObservers.removeAll()
+        lastSaveTime = 0
+    }
+
     /// 当前 queue 片下标
     var currentSeriesIndex: Int { nextSeriesIndex }
 
     /// 换 queue 下标（刷剧 next/prev）
     func advanceSeries(to index: Int) {
         guard payload.queue.indices.contains(index) else { return }
+        beginEpisodeSwitch()
         nextSeriesIndex = index
         let item = payload.queue[index]
         let newPayload = PlayerPayload(args: [
@@ -351,7 +464,10 @@ final class PlayerViewController: UIViewController {
     /// binge-full：当前剧从指定集开播
     func jumpToEpisode(_ episode: Int) {
         if let idx = episodes.firstIndex(of: episode) {
+            beginEpisodeSwitch()
             currentIndex = idx
+            didApplySeek = false
+            seekOnReady = 0
             itemLoaded = false
             loadCurrentEpisode()
         }
@@ -382,6 +498,8 @@ final class PlayerViewController: UIViewController {
 
     /// 加载当前集：resolver 取流 → 入队播放 + 预建下一集
     private func loadCurrentEpisode() {
+        beginEpisodeSwitch()
+        let generation = currentGeneration
         let episodeNumber = episodes.indices.contains(currentIndex) ? episodes[currentIndex] : 1
         let seriesId = payload.itemId.isEmpty ? payload.itemTitle : payload.itemId
         let source = payload.source
@@ -390,7 +508,7 @@ final class PlayerViewController: UIViewController {
         let positionOverride = payload.position / 1000
         itemResolver(seriesId, episodeNumber, source) { [weak self] playable in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, generation == self.currentGeneration else { return }
                 self.loadingIndicator.stopAnimating()
                 guard let playable else {
                     self.showError("第 \(episodeNumber) 集取流失败，请重试或换集")
@@ -433,7 +551,8 @@ final class PlayerViewController: UIViewController {
     private func applyResumeSeek() {
         didApplySeek = true
         let target = CMTime(seconds: seekOnReady, preferredTimescale: 600)
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: CMTime(value: 1, timescale: 2))
+        // 续播必须精确落点：toleranceAfter 会造成最多 0.5s 的续播位置偏移
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
         seekOnReady = 0
     }
 
@@ -473,6 +592,7 @@ final class PlayerViewController: UIViewController {
     private func goNextEpisode() {
         let nextIndex = currentIndex + 1
         if episodes.indices.contains(nextIndex) {
+            beginEpisodeSwitch()
             currentIndex = nextIndex
             didApplySeek = false
             seekOnReady = 0
@@ -503,6 +623,7 @@ final class PlayerViewController: UIViewController {
 
     private func goPrevEpisode() {
         guard currentIndex > 0 else { return }
+        beginEpisodeSwitch()
         currentIndex -= 1
         didApplySeek = false
         seekOnReady = 0
@@ -709,7 +830,8 @@ final class PlayerViewController: UIViewController {
         let duration = player.currentItem?.duration.seconds ?? 0
         guard duration.isFinite, duration > 0 else { return }
         let target = CMTime(seconds: Double(sender.value) * duration, preferredTimescale: 600)
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: CMTime(value: 1, timescale: 2))
+        // 手动拖动进度条落点要精确
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
         didApplySeek = true
         startAutoHide()
     }
@@ -732,6 +854,8 @@ final class PlayerViewController: UIViewController {
 
     @objc private func close(_ sender: UIButton?) {
         saveProgressNow(completed: false)
+        beginEpisodeSwitch()
+        HeaderAssetLoader.close()
         player.pause()
         player.removeAllItems()
         dismiss(animated: true)

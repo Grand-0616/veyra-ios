@@ -110,7 +110,9 @@ final class BingeService {
     func exit() async throws -> Bool {
         active = false
         suspended = false
-        player.pausePlayback()
+        // 收口关闭播放器（PlayerService.dismissActivePlayer），并注销本会话伪 URL 注册表
+        PlayerService.dismissActivePlayer()
+        HeaderAssetLoader.close()
         bridge?.evaluate("window.hgBingeUpdate && window.hgBingeUpdate()")
         return true
     }

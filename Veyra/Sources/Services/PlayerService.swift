@@ -31,6 +31,15 @@ final class PlayerService {
         self.bridge = bridge
         self.content = content
         self.account = account
+        // 播放会话结束（HeaderAssetLoader.close）时清预热缓存：
+        // 缓存里的伪 URL 已失效，留着会在下次播放时报「资源已失效」
+        NotificationCenter.default.addObserver(
+            forName: .veyraLoaderDidReset, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.prewarmLock.lock()
+            self.prewarmedItems.removeAll()
+            self.prewarmLock.unlock()
+        }
     }
 
     // MARK: - open-player（payload 契约见 analysis/player-architecture.md §1.3）
@@ -40,8 +49,10 @@ final class PlayerService {
         guard let item = payload.item, let id = item["id"] as? String, !id.isEmpty else {
             throw BridgeError("缺少影片信息")
         }
-        // 点击瞬间预取当前集取流（与 UI 冷启动并行）
-        await prewarmStream(id: id, episode: payload.episode, source: payload.source)
+        // 点击瞬间预取当前集取流：fire-and-forget（不阻塞 present，命中则首集秒播）
+        Task { [weak self] in
+            await self?.prewarmStream(id: id, episode: payload.episode, source: payload.source)
+        }
 
         present { [weak self] in
             let vc = PlayerViewController(
@@ -130,11 +141,15 @@ final class PlayerService {
             return true
         }
         var entries: [(Int, URL)] = []
-        // 先试合并产物（0），PlayerViewController 会把 episode 0 视作整包
-        let mergedURL = HeaderAssetLoader.register(
-            url: URL(string: "\(base)/api/download/files/\(id.urlEncoded)/0")!,
-            headers: token.isEmpty ? [:] : ["Authorization": "Bearer \(token)"])
-        entries.append((0, mergedURL))
+        // index=0 = 合并产物（整包）：仅真实存在（HEAD 200）才插入。
+        // 修复：原实现无条件插入导致 resolver 的 `?? urls.first` 永远命中 0，
+        // 逐集条目变成死代码（合并产物不存在时整包播放必然失败）。
+        if await nasMergedFileExists(id: id, base: base, token: token) {
+            let mergedURL = HeaderAssetLoader.register(
+                url: URL(string: "\(base)/api/download/files/\(id.urlEncoded)/0")!,
+                headers: token.isEmpty ? [:] : ["Authorization": "Bearer \(token)"])
+            entries.append((0, mergedURL))
+        }
         for ep in episodes {
             let u = HeaderAssetLoader.register(
                 url: URL(string: "\(base)/api/download/files/\(id.urlEncoded)/\(ep)")!,
@@ -143,6 +158,21 @@ final class PlayerService {
         }
         presentLocal(title: title, urls: entries)
         return true
+    }
+
+    /// 探测 NAS 合并产物（index 0）是否真实存在：HEAD 200/206。
+    /// 探测失败（网络错误/超时）按不存在处理 → 逐集回退可播。
+    private func nasMergedFileExists(id: String, base: String, token: String) async -> Bool {
+        guard let url = URL(string: "\(base)/api/download/files/\(id.urlEncoded)/0") else { return false }
+        var req = URLRequest(url: url)
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        req.httpMethod = "HEAD"
+        req.timeoutInterval = 15
+        guard let (_, response) = try? await URLSession.shared.data(for: req),
+              let http = response as? HTTPURLResponse else { return false }
+        return (200..<300).contains(http.statusCode)
     }
 
     private func presentLocal(title: String, urls: [(episode: Int, url: URL)]) {
@@ -371,13 +401,31 @@ final class PlayerService {
 
     // MARK: - 全屏呈现（主线程）
 
+    /// 收口：关闭仍在展示的播放器（present 防叠加、BingeService.exit 共用）。
+    /// activeController 是共享状态，BingeService 与本服务都可能触发关闭，统一走这里。
+    static func dismissActivePlayer(animated: Bool = true) {
+        let dismiss = {
+            if let top = topMostViewController() as? PlayerViewController {
+                top.dismiss(animated: animated)
+            }
+        }
+        if Thread.isMainThread { dismiss() } else { DispatchQueue.main.async(execute: dismiss) }
+    }
+
+    private static func topMostViewController() -> UIViewController? {
+        guard let window = UIApplication.shared.connectedScenes
+            .compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first,
+              let root = window.rootViewController else { return nil }
+        var top: UIViewController = root
+        while let presented = top.presentedViewController { top = presented }
+        return top
+    }
+
     private func present(_ make: @escaping () -> PlayerViewController) {
         DispatchQueue.main.async { [weak self] in
-            guard let window = UIApplication.shared.connectedScenes
-                .compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first,
-                  let root = window.rootViewController else { return }
-            var top = root
-            while let presented = top.presentedViewController { top = presented }
+            // 防叠加：已有播放器在展示（刷剧换开/重复 open）先收掉旧的再开新的
+            PlayerService.dismissActivePlayer(animated: false)
+            guard let top = PlayerService.topMostViewController() else { return }
             let vc = make()
             vc.modalPresentationStyle = .fullScreen
             vc.modalTransitionStyle = .crossDissolve

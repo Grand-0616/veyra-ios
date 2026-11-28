@@ -1,11 +1,63 @@
 import Foundation
 import Security
 
+// MARK: - Keychain 封装（Security framework 原生 API，无第三方库）
+
+/// 敏感值存储：token / 远程存储密码。service 统一 "com.veyra.ios"，account 作键名。
+enum KeychainStore {
+    private static let service = "com.veyra.ios"
+
+    static func read(_ account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data,
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        return text
+    }
+
+    static func write(_ value: String, account: String) {
+        let data = Data(value.utf8)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let update: [String: Any] = [kSecValueData as String: data]
+        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+        if status == errSecItemNotFound {
+            var add = query
+            add[kSecValueData as String] = data
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            SecItemAdd(add as CFDictionary, nil)
+        }
+    }
+
+    @discardableResult
+    static func delete(_ account: String) -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        return SecItemDelete(query as CFDictionary) == errSecSuccess
+    }
+}
+
 /// 后端 REST 客户端：Bearer token + JSON。
 /// 端点清单见 analysis/platform-misc.md（Express 后端）。
 final class BackendClient {
     static let shared = BackendClient()
     private let store = KeyValueStore.shared
+
+    /// Keychain account：认证 token（kSecClassGenericPassword / com.veyra.ios）。
+    private static let tokenAccount = "auth-token"
 
     var base: String {
         get { store.string("server-base") ?? "" }
@@ -13,14 +65,67 @@ final class BackendClient {
     }
 
     var token: String {
-        get { store.string("auth-token") ?? "" }
-        set { store.set(newValue, for: "auth-token") }
+        get {
+            // Keychain miss 时回读旧 UserDefaults 值（kv.auth-token）迁移到 Keychain，再清掉旧值。
+            if let value = KeychainStore.read(Self.tokenAccount), !value.isEmpty { return value }
+            if let legacy = store.string("auth-token"), !legacy.isEmpty {
+                KeychainStore.write(legacy, account: Self.tokenAccount)
+                store.set("", for: "auth-token")
+                return legacy
+            }
+            return ""
+        }
+        set {
+            KeychainStore.write(newValue, account: Self.tokenAccount)
+            // 清掉历史遗留在 UserDefaults 的明文旧值（KeyValueStore 无删除 API，置空等价清除）。
+            store.set("", for: "auth-token")
+        }
+    }
+
+    /// 登出 / 失效：彻底移除 Keychain 条目与 UserDefaults 遗留值。
+    func clearToken() {
+        KeychainStore.delete(Self.tokenAccount)
+        store.set("", for: "auth-token")
+    }
+
+    /// 局域网 IPv4 判定：10. / 192.168. / 172.16-31. / 127.（含 .local mDNS 主机名）。
+    static func isPrivateLANHost(_ host: String) -> Bool {
+        if host.hasSuffix(".local") { return true }
+        let raw = host.split(separator: ".")
+        guard raw.count == 4 else { return false }
+        let parts = raw.compactMap { Int($0) }
+        // 任一段非数字（compactMap 丢弃后 count<4）即不当作合法 IPv4。
+        guard parts.count == 4, parts.allSatisfy({ (0...255).contains($0) }) else { return false }
+        if parts[0] == 10 { return true }
+        if parts[0] == 192, parts[1] == 168 { return true }
+        if parts[0] == 172, (16...31).contains(parts[1]) { return true }
+        if parts[0] == 127 { return true }
+        return false
     }
 
     func requireBase() throws -> String {
         let value = base.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { throw BridgeError("未配置后端地址") }
-        return value.hasPrefix("http") ? value : "http://\(value)"
+        // ATS 折中方案：Info.plist 保留 NSAllowsArbitraryLoads（用户可自填任意
+        // http 后端地址，NSExceptionDomains 无法枚举覆盖自填地址），由应用层在此
+        // 对外网地址强制 https 前缀，仅放行局域网段（10./192.168./172.16-31./127.）
+        // 与 .local 的 http，兼顾自填能力与传输安全。
+        let hasScheme = value.range(of: "^[a-zA-Z][a-zA-Z0-9+.-]*://", options: .regularExpression) != nil
+        var candidate = value
+        if !hasScheme {
+            let hostPart = (URL(string: "scheme://\(value)")?.host) ?? value
+            candidate = Self.isPrivateLANHost(hostPart) ? "http://\(value)" : "https://\(value)"
+        }
+        guard let url = URL(string: candidate),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else {
+            throw BridgeError("后端地址无效")
+        }
+        if scheme == "http", !Self.isPrivateLANHost(host) {
+            throw BridgeError("外网地址必须使用 https（局域网 10./192.168./172.16-31./127. 允许 http）")
+        }
+        return candidate
     }
 
     func url(_ path: String) throws -> URL {
@@ -153,7 +258,8 @@ final class AccountService {
     }
 
     func logout() async throws -> [String: Any] {
-        backend.token = ""
+        // 登出时彻底删除 Keychain 中的 token（SecItemDelete），而非只置空。
+        backend.clearToken()
         profile = ["userId": "", "username": "", "role": "", "loggedIn": false, "avatar": ""]
         saveProfile()
         return profile
@@ -164,7 +270,9 @@ final class AccountService {
         guard isLoggedIn else { return profile }
         do {
             let user = try await backend.request(.get, "/api/me") as? [String: Any] ?? [:]
-            if let userId = user["userId"] as? String, userId == self.userId || userId.isEmpty == false {
+            // 单条件匹配：后端返回的 userId 与本地一致才覆盖，
+            // 防止后端异常返回他人资料时覆盖本地登录态。
+            if let userId = user["userId"] as? String, userId == self.userId {
                 profile = user
                 profile["loggedIn"] = true
                 saveProfile()

@@ -9,8 +9,8 @@ struct VeyraApp: App {
         WindowGroup {
             ShellView()
                 .ignoresSafeArea(.container)
-                .statusBarHidden(true)
-                .persistentSystemOverlays(.hidden)
+            // 状态栏交给 ShellController.prefersStatusBarHidden（跟 detailMode，
+            // 全屏播放/详情时隐藏，其余显示）；这里不再强制常隐。
         }
     }
 }

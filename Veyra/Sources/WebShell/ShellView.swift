@@ -63,6 +63,11 @@ final class ShellController: UIViewController {
         webView.load(URLRequest(url: URL(string: "appassets://veyra.local/assets/app.html")!))
 
         navigationController?.setNavigationBarHidden(true, animated: false)
+
+        // 返回手势：BackGestureCenter.enabled 由桥 setBackEnabled 控制。
+        view.addGestureRecognizer(edgePanGesture)
+        // 前后台切换推送（viewWillAppear 只覆盖导航返回，覆盖冷后台唤醒）。
+        observeForeground()
     }
 
     override func viewDidLayoutSubviews() {
@@ -79,5 +84,63 @@ final class ShellController: UIViewController {
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         bridge?.handleBackground()
+    }
+
+    // MARK: - 前后台切换 / 主题
+
+    private var foregroundObservers: [NSObjectProtocol] = []
+
+    /// Android onRestart/onResume 等价：回前台时重新推送 insets 并触发 hgResume。
+    private func observeForeground() {
+        let center = NotificationCenter.default
+        let handler: (Notification) -> Void = { [weak self] _ in
+            guard let self else { return }
+            self.bridge?.pushInsets()
+            self.bridge?.handleForeground()
+        }
+        foregroundObservers.append(center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main, using: handler))
+        foregroundObservers.append(center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main, using: handler))
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) {
+            bridge?.pushTheme()
+        }
+    }
+
+    // MARK: - 返回手势（BackGestureCenter + edge pan → window.hgBack）
+
+    private lazy var edgePanGesture: UIScreenEdgePanGestureRecognizer = {
+        let gesture = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEdgePan(_:)))
+        gesture.edges = .left
+        gesture.delegate = self
+        return gesture
+    }()
+
+    @objc private func handleEdgePan(_ gesture: UIScreenEdgePanGestureRecognizer) {
+        guard gesture.state == .ended else { return }
+        // hgBack() 返回 true 表示页面自行消费了返回；false 时回退到原生 pop/dismiss。
+        webView?.evaluateJavaScript("window.hgBack ? window.hgBack() : false") { [weak self] result, _ in
+            guard let self, (result as? Bool) != true else { return }
+            if let nav = self.navigationController, nav.viewControllers.count > 1 {
+                nav.popViewController(animated: true)
+            } else {
+                self.dismiss(animated: true)
+            }
+        }
+    }
+}
+
+extension ShellController: UIGestureRecognizerDelegate {
+    /// 与 UIViewController 自定义过渡 / WebView 内部手势避让：仅当 BackGestureCenter 开启时识别。
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        false
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        gestureRecognizer === edgePanGesture ? BackGestureCenter.shared.enabled : true
     }
 }

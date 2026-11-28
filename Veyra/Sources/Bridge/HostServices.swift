@@ -52,6 +52,8 @@ final class HostServices {
 final class KeyValueStore {
     static let shared = KeyValueStore()
     private let defaults = UserDefaults.standard
+    /// UserDefaults 读-改-写不是原子操作，串行队列保护 cachedWrite 避免并发丢写。
+    private let ioQueue = DispatchQueue(label: "veyra.kvstore")
 
     func string(_ key: String) -> String? { defaults.string(forKey: "kv.\(key)") }
     func set(_ value: String?, for key: String) { defaults.set(value ?? "", forKey: "kv.\(key)") }
@@ -77,9 +79,11 @@ final class KeyValueStore {
         }
     }
     func cachedWrite(_ key: String, value: String) {
-        var cache = defaults.dictionary(forKey: "veyra.appstore") ?? [:]
-        cache[key] = value
-        defaults.set(cache, forKey: "veyra.appstore")
+        ioQueue.sync {
+            var cache = defaults.dictionary(forKey: "veyra.appstore") ?? [:]
+            cache[key] = value
+            defaults.set(cache, forKey: "veyra.appstore")
+        }
     }
     func cachedClear() { defaults.removeObject(forKey: "veyra.appstore") }
 }

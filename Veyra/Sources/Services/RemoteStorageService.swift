@@ -22,8 +22,9 @@ final class RemoteStorageService {
     private let store = KeyValueStore.shared
     private let fm = FileManager.default
 
-    /// 串行执行队列：局域网带宽有限，上传互相排队（与 Android 一致）。
-    private let transferQueue = DispatchQueue(label: "veyra.remote.transfer")
+    /// 串行执行泵：AsyncStream 逐个消费 job（局域网带宽有限，上传互相排队，与 Android 一致）。
+    /// job 跑在 Swift 协作线程池上，不再用 DispatchQueue + semaphore.wait 阻塞占死线程。
+    private let transferPump = SerialJobPump()
     private let lock = NSLock()
     private var jobs: [TransferJob] = []
     private var loadedJobs = false
@@ -74,6 +75,8 @@ final class RemoteStorageService {
         servers.removeAll { ($0["id"] as? String) == id }
         guard servers.count != before else { throw BridgeError("存储不存在") }
         Self.saveServers(servers)
+        // 删除服务器时同步清理 Keychain 里的密码条目（SecItemDelete）。
+        KeychainStore.delete(Self.passAccount(id))
         return ["ok": true]
     }
 
@@ -173,8 +176,8 @@ final class RemoteStorageService {
         trimJobs()
         persistJobs()
         let snapshot = job.snapshot()
-        transferQueue.async { [weak self] in
-            self?.run(job, server: server)
+        transferPump.enqueue { [weak self] in
+            await self?.run(job, server: server)
         }
         return snapshot
     }
@@ -203,9 +206,10 @@ final class RemoteStorageService {
         return nil
     }
 
-    // MARK: - 传输执行（串行队列）
+    // MARK: - 传输执行（串行泵逐个消费）
 
-    private func run(_ job: TransferJob, server: [String: Any]) {
+    /// async/await 版：job 在协作线程池执行，不再 semaphore.wait 阻塞串行队列线程。
+    private func run(_ job: TransferJob, server: [String: Any]) async {
         let type = server["type"] as? String ?? ""
         if type != "webdav" {
             let name = Self.typeNameMap[type] ?? type
@@ -214,19 +218,13 @@ final class RemoteStorageService {
         }
         job.setStatus("running", detail: "连接服务器…")
         persistJobs()
-
-        let semaphore = DispatchSemaphore(value: 0)
-        Task {
-            do {
-                try await webdavUpload(job: job, server: server)
-            } catch {
-                if !job.canceled {
-                    fail(job, "WebDAV 上传失败：\(error.localizedDescription)")
-                }
+        do {
+            try await webdavUpload(job: job, server: server)
+        } catch {
+            if !job.canceled {
+                fail(job, "WebDAV 上传失败：\(error.localizedDescription)")
             }
-            semaphore.signal()
         }
-        semaphore.wait()
     }
 
     private func webdavUpload(job: TransferJob, server: [String: Any]) async throws {
@@ -282,6 +280,8 @@ final class RemoteStorageService {
                 throw BridgeError("上传失败（HTTP \(code)）：\(name)")
             }
             // 传完立刻量一次远端大小：对不上说明传残了，这种绝不能删本地。
+            // HEAD 校验失败（remote 保持 -1，拿不到远端大小）同样计入 unverified，
+            // 与「远端大小和本地对不上」走同一路径——宁可保留本地也不误删。
             var remote: Int = -1
             if var head = URLRequest(url: target) as URLRequest? {
                 head.httpMethod = "HEAD"
@@ -293,7 +293,7 @@ final class RemoteStorageService {
                     if length >= 0 { remote = length }
                 }
             }
-            if remote >= 0, remote != size { unverified += 1 }
+            if remote != size { unverified += 1 }
             job.bytes += Int64(size)
             job.setDone(index + 1)
         }
@@ -454,17 +454,50 @@ final class RemoteStorageService {
         }
     }
 
-    // MARK: - 服务器配置（本地存储）
+    // MARK: - 服务器配置（本地存储；密码走 Keychain，UserDefaults 只留非敏感字段）
+
+    /// Keychain account：远程存储密码（kSecClassGenericPassword / com.veyra.ios）。
+    static func passAccount(_ id: String) -> String { "remote-pass.\(id)" }
 
     static func storedServers() -> [[String: Any]] {
         guard let text = KeyValueStore.shared.string(serversKey),
               let data = text.data(using: .utf8),
-              let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+              var array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+        var migrated = false
+        for (index, server) in array.enumerated() {
+            let id = (server["id"] as? String) ?? ""
+            let account = passAccount(id)
+            if let legacy = server["pass"] as? String, !legacy.isEmpty {
+                // 旧版本密码明文存 UserDefaults（remote-servers 的 pass 字段）：
+                // 迁移时保留 array 内的明文，由下方 saveServers 统一写入 Keychain 并
+                // 脱敏落盘（此处不能先置空——saveServers 对空 pass 会删 Keychain 条目）。
+                KeychainStore.write(legacy, account: account)
+                migrated = true
+            } else {
+                array[index]["pass"] = KeychainStore.read(account) ?? ""
+            }
+        }
+        if migrated { saveServers(array) }
         return array
     }
 
     static func saveServers(_ servers: [[String: Any]]) {
-        if let data = try? JSONSerialization.data(withJSONObject: servers),
+        // 密码写入 Keychain，UserDefaults 里的 remote-servers JSON 只留空 pass 占位
+        //（桥协议字段名不变，publicView 的 hasPass 由读取侧注入 pass 后计算）。
+        var sanitized: [[String: Any]] = []
+        for var server in servers {
+            let id = (server["id"] as? String) ?? ""
+            let pass = (server["pass"] as? String) ?? ""
+            let account = passAccount(id)
+            if pass.isEmpty {
+                KeychainStore.delete(account)
+            } else {
+                KeychainStore.write(pass, account: account)
+            }
+            server["pass"] = ""
+            sanitized.append(server)
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: sanitized),
            let text = String(data: data, encoding: .utf8) {
             KeyValueStore.shared.set(text, for: serversKey)
         }
@@ -678,5 +711,28 @@ final class RemoteStorageService {
         let bytes = (0..<16).map { _ in UInt8.random(in: 0...255) }
         let hex = bytes.map { String(format: "%02x", $0) }.joined()
         return String(hex.prefix(length))
+    }
+}
+
+// MARK: - 串行任务泵（替代 DispatchQueue + semaphore.wait 的阻塞方案）
+
+/// AsyncStream 单消费者：生产者 yield 入队，消费者逐个 await 执行，
+/// 保持串行语义（上传互相排队）同时不再占死一条 GCD 串行线程。
+final class SerialJobPump {
+    private let continuation: AsyncStream<() async -> Void>.Continuation
+
+    init() {
+        var cont: AsyncStream<() async -> Void>.Continuation!
+        let stream = AsyncStream<() async -> Void> { cont = $0 }
+        self.continuation = cont
+        Task {
+            for await work in stream {
+                await work()
+            }
+        }
+    }
+
+    func enqueue(_ work: @escaping () async -> Void) {
+        continuation.yield(work)
     }
 }

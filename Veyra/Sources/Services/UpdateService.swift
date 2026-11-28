@@ -47,7 +47,10 @@ final class UpdateService {
 
     private func fetchStatus() async throws -> [String: Any] {
         let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
-        var request = URLRequest(url: URL(string: Self.releaseAPI)!)
+        guard let apiURL = URL(string: Self.releaseAPI) else {
+            throw BridgeError("更新检查地址非法")
+        }
+        var request = URLRequest(url: apiURL)
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 30

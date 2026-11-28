@@ -51,6 +51,9 @@ final class BridgeCenter: NSObject, WKScriptMessageHandler {
                 self?.evaluate("window.hgQrScan && window.hgQrScan(\(ok.jsonLiteral), \(message.jsonLiteral))")
             }
         case "startLoginHost":
+            // TODO: LanTextRelay 局域网扫码中继未实现（DeviceLinkService.textRelay 恒 nil）。
+            // app.js:326 依赖 window.AndroidHost.startLoginHost() 同步返回 JSON，
+            // 改异步 request 会破坏调用形状；当前 relay 为空实现，保持同步语义 + pushSyncCache。
             _ = dispatch.services.textRelay?.ensureStarted()
             pushSyncCache()
         case "bingeDrag":
@@ -96,11 +99,11 @@ final class BridgeCenter: NSObject, WKScriptMessageHandler {
     /// Android publishWindowInsets 等价：状态栏/安全区 insets（dp）。
     func pushInsets() {
         guard let window = host?.view.window else { return }
+        // safeAreaInsets 已是 point 单位（= dp），与安卓 dp 语义对齐；不做 scale 换算。
         let safe = window.safeAreaInsets
-        let scale = window.screen.scale
-        let status = safe.top / scale
-        let bottom = safe.bottom / scale
-        let left = safe.left / scale
+        let status = safe.top
+        let bottom = safe.bottom
+        let left = safe.left
         evaluate("window.hgWindowInsets && window.hgWindowInsets(\(Double(status).decimal(2)))")
         evaluate("window.hgSafeInsets && window.hgSafeInsets && window.hgSafeInsets(\(Double(bottom).decimal(2)), \(Double(left).decimal(2)))")
     }
@@ -110,12 +113,23 @@ final class BridgeCenter: NSObject, WKScriptMessageHandler {
         dispatch.services.accountForeground()
     }
 
+    /// Android MainActivity.java:564 等价：window.hgTheme(<dark 布尔>) 推送系统明暗。
+    func pushTheme() {
+        let dark = UITraitCollection.current.userInterfaceStyle == .dark
+        evaluate("window.hgTheme && window.hgTheme(\\(dark.jsonLiteral))")
+    }
+
     func handleBackground() {}
 
     /// 安全线程模型：WKWebView evaluateJavaScript 只能主线程。
+    /// 已在主线程时同步直调，避免 async 双跳导致的时序偏移。
     func evaluate(_ script: String) {
-        DispatchQueue.main.async { [weak self] in
-            self?.webView?.evaluateJavaScript(script, completionHandler: nil)
+        if Thread.isMainThread {
+            webView?.evaluateJavaScript(script, completionHandler: nil)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.webView?.evaluateJavaScript(script, completionHandler: nil)
+            }
         }
     }
 
@@ -155,8 +169,9 @@ enum JSON {
 
 extension String {
     var jsonLiteral: String {
-        let data = (try? JSONSerialization.data(withJSONObject: self)) ?? Data("".utf8)
-        return String(data: data, encoding: .utf8) ?? "\"\""
+        // 兜底返回带引号的 "null" 字面量（与 JS 端字符串 "null" 对齐），空串会破坏实参数。
+        let data = (try? JSONSerialization.data(withJSONObject: self)) ?? Data("\"null\"".utf8)
+        return String(data: data, encoding: .utf8) ?? "\"null\""
     }
 }
 

@@ -29,6 +29,9 @@ targets:
         CFBundleVersion: "1"
         UILaunchScreen: {}
         UIRequiresFullScreen: true
+        # 播放器后台续播（AVAudioSession .playback）
+        UIBackgroundModes:
+          - audio
         UIStatusBarHidden: true
         UIViewControllerBasedStatusBarAppearance: true
         UISupportedInterfaceOrientations:
@@ -38,6 +41,9 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        # ATS 折中：保留 NSAllowsArbitraryLoads。原因——用户可自填任意 http 后端地址
+        # （NAS 场景），NSExceptionDomains 无法枚举覆盖自填地址；外网 http 改由
+        # AccountService.requireBase() 在应用层强制 https（局域网段允许 http）。
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         NSLocalNetworkUsageDescription: Veyra 需要访问局域网内的后端服务器与设备

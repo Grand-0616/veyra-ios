@@ -67,6 +67,8 @@ final class DownloadService {
         var keepRaw = false
         var episodes: [[String: Any]]
         var canceled = false
+        /// 当前执行体（cancel() 时联动取消 Swift Task，让在途 URLSession 下载立即停止）
+        var workerTask: Task<Void, Never>?
         var createdAt = Int(Date().timeIntervalSince1970 * 1000)
 
         init(id: String, source: String, title: String, episodes: [[String: Any]]) {
@@ -297,6 +299,8 @@ final class DownloadService {
         guard let task = find(id) else { throw BridgeError("任务不存在") }
         lock.lock()
         task.canceled = true
+        // 联动取消执行体：在途 URLSession.download 立即抛 CancellationError 中断
+        task.workerTask?.cancel()
         task.status = "canceled"
         task.detail = "已取消"
         lock.unlock()
@@ -393,15 +397,26 @@ final class DownloadService {
     // MARK: - 本机下载主流程
 
     private func runDetached(_ task: DlTask) {
-        Task.detached(priority: .utility) { [weak self] in
+        lock.lock()
+        task.workerTask = Task.detached(priority: .utility) { [weak self] in
             await self?.run(task)
         }
+        lock.unlock()
+    }
+
+    /// DlTask.canceled 的加锁读取（与 persist 同一把锁，消除标志位竞态）
+    private func isCanceled(_ task: DlTask) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return task.canceled
     }
 
     private func run(_ task: DlTask) async {
         await gate.enter()
         await runBody(task)
         await gate.leave()
+        lock.lock()
+        task.workerTask = nil
+        lock.unlock()
     }
 
     private func runBody(_ task: DlTask) async {
@@ -410,7 +425,7 @@ final class DownloadService {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let n = task.episodes.count
             for i in 0..<n {
-                if task.canceled { return }
+                if isCanceled(task) { return }
                 let ep = task.episodes[i]
                 let url = ep["url"] as? String ?? ""
                 let keyHex = ep["key"] as? String ?? ""
@@ -434,7 +449,7 @@ final class DownloadService {
                 task.percent = min(90.0, 90.0 * Double(task.doneCount) / Double(max(1, n)))
                 lock.unlock()
             }
-            if task.canceled { return }
+            if isCanceled(task) { return }
             // 收尾：分集转正到剧集目录「第NN集.mp4」（真实集号取 ep.index）
             let edir = episodeDir(task.title)
             try FileManager.default.createDirectory(at: edir, withIntermediateDirectories: true)
@@ -456,7 +471,7 @@ final class DownloadService {
             persist()
         } catch {
             lock.lock()
-            if !task.canceled {
+            if !isCanceled(task) {
                 task.status = "failed"
                 let msg = (error as? BridgeError)?.message ?? error.localizedDescription
                 task.error = task.error.isEmpty ? msg : task.error + "\n" + msg
@@ -479,35 +494,30 @@ final class DownloadService {
             || url.contains("video.225600.xyz")
     }
 
-    /// 明文直下：流式写 .part 再原子改名（半截文件不会被复用）。
+    /// 明文直下：URLSession 系统分块落盘（download(for:) 返回临时文件，不进内存、不逐字节迭代），
+    /// 完成后挪到 .part 再原子转正（半截文件不会被复用）。
+    /// 取消：Task 取消时 download(for:) 抛 CancellationError，自动中断。
     private func downloadPlain(url: String, to out: URL) async throws {
         guard let u = URL(string: curlSafe(url)) else { throw BridgeError("下载地址无效") }
         var req = URLRequest(url: u)
         req.setValue(Self.mediaUA, forHTTPHeaderField: "User-Agent")
         req.timeoutInterval = 60
-        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        let (tmp, response) = try await URLSession.shared.download(for: req)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            try? FileManager.default.removeItem(at: tmp)
             throw BridgeError("下载失败 HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1)")
         }
         let part = out.appendingPathExtension("part")
         try? FileManager.default.removeItem(at: part)
-        FileManager.default.createFile(atPath: part.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: part)
+        try? FileManager.default.removeItem(at: out)
         do {
-            var buf = Data()
-            for try await chunk in bytes {
-                buf.append(chunk)
-                if buf.count >= 64 * 1024 { try handle.write(contentsOf: buf); buf.removeAll(keepingCapacity: true) }
-            }
-            if !buf.isEmpty { try handle.write(contentsOf: buf) }
-            try handle.close()
+            try FileManager.default.moveItem(at: tmp, to: part)
+            try FileManager.default.moveItem(at: part, to: out)
         } catch {
-            try? handle.close()
+            try? FileManager.default.removeItem(at: tmp)
             try? FileManager.default.removeItem(at: part)
             throw error
         }
-        try? FileManager.default.removeItem(at: out)
-        try FileManager.default.moveItem(at: part, to: out)
     }
 
     // MARK: - 黄果 HLS：解析 → 并发分片 → CBC 解密 → 拼接
@@ -653,7 +663,18 @@ final class DownloadService {
     private func downloadM3u8(task: DlTask, url: String, keyHex: String, out: URL, epNo: Int, total: Int) async throws {
         let work = out.deletingLastPathComponent().appendingPathComponent("m3u8-w\(epNo)")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: work) }   // v1 不保留分片（无合并阶段）
+        // 仅成功路径清理 work（先删 seg-* 再删目录）；失败保留 —— 重试时 isPlayable(segFile) 跳过已完成分片
+        var succeeded = false
+        defer {
+            if succeeded {
+                if let kids = try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil) {
+                    for kid in kids where kid.lastPathComponent.hasPrefix("seg-") {
+                        try? FileManager.default.removeItem(at: kid)
+                    }
+                }
+                try? FileManager.default.removeItem(at: work)
+            }
+        }
 
         var pl = Playlist()
         var entries = 0
@@ -673,7 +694,7 @@ final class DownloadService {
             for _ in 0..<workers {
                 group.addTask { [weak self] in
                     guard let self else { return }
-                    while !task.canceled {
+                    while !isCanceled(task) {
                         let idx = await counter.next()
                         if idx >= segN { break }
                         let segFile = work.appendingPathComponent(String(format: "seg-%04d.ts", idx))
@@ -686,7 +707,7 @@ final class DownloadService {
             }
             try await group.waitForAll()
         }
-        if task.canceled { return }
+        if isCanceled(task) { return }
 
         // 逐段解密 + 追加写入单集 mp4
         let part = out.appendingPathExtension("part")
@@ -711,6 +732,7 @@ final class DownloadService {
         try? handle.close()
         try? FileManager.default.removeItem(at: out)
         try FileManager.default.moveItem(at: part, to: out)
+        succeeded = true
     }
 
     private func noteSegmentDone(task: DlTask, segIdx: Int, segN: Int, epNo: Int, total: Int) {
@@ -1029,7 +1051,9 @@ final class DownloadService {
         return snap
     }
 
-    /// 从后端认证下载文件到本地（流式写 .part + 原子改名，避免整集进内存）。
+    /// 从后端认证下载文件到本地：URLSession 系统分块落盘（download(for:) 返回临时文件），
+    /// attributesOfItem 取大小后挪 .part 再原子转正，返回总字节数。
+    /// （旧实现逐字节 for-await 迭代，整集拉取时 CPU 空转且极慢，已废弃。）
     private func backendDownloadFile(path: String, to out: URL) async throws -> Int64 {
         let url = try backend.url(path)
         var req = URLRequest(url: url)
@@ -1037,34 +1061,23 @@ final class DownloadService {
             req.setValue("Bearer \(backend.token)", forHTTPHeaderField: "Authorization")
         }
         req.timeoutInterval = 300
-        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        let (tmp, response) = try await URLSession.shared.download(for: req)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            try? FileManager.default.removeItem(at: tmp)
             throw BridgeError("拉取失败 HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1)")
         }
+        let total = ((try? FileManager.default.attributesOfItem(atPath: tmp.path))?[.size] as? Int64) ?? 0
         let part = out.appendingPathExtension("part")
         try? FileManager.default.removeItem(at: part)
-        FileManager.default.createFile(atPath: part.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: part)
-        var total: Int64 = 0
+        try? FileManager.default.removeItem(at: out)
         do {
-            var buf = Data()
-            for try await byte in bytes {
-                buf.append(byte)
-                total += 1
-                if buf.count >= 256 * 1024 {
-                    try handle.write(contentsOf: buf)
-                    buf.removeAll(keepingCapacity: true)
-                }
-            }
-            if !buf.isEmpty { try handle.write(contentsOf: buf) }
-            try handle.close()
+            try FileManager.default.moveItem(at: tmp, to: part)
+            try FileManager.default.moveItem(at: part, to: out)
         } catch {
-            try? handle.close()
+            try? FileManager.default.removeItem(at: tmp)
             try? FileManager.default.removeItem(at: part)
             throw error
         }
-        try? FileManager.default.removeItem(at: out)
-        try FileManager.default.moveItem(at: part, to: out)
         return total
     }
 }
