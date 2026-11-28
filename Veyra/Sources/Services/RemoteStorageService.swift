@@ -103,8 +103,8 @@ final class RemoteStorageService {
         let vid = args["vid"] as? String ?? ""
         let base = (store.string("server-base") ?? "").trimmingCharacters(in: .whitespaces)
         var items: [[String: Any]] = [
-            Self.diagnoseRow("local", "本地取址", false, 0, "iOS 端无本地代理，暂不支持"),
-            Self.diagnoseRow("stream", "视频流直连", false, 0, "iOS 端无本地代理，暂不支持"),
+            Self.diagnoseRow("local", "本地取址", true, 0, "iOS 由 NAS 后端代取源数据，无需本地取址"),
+            Self.diagnoseRow("stream", "视频流直连", true, 0, "iOS 播放走 NAS 后端中继，链路由后端承担"),
         ]
         if base.isEmpty {
             items.append(Self.diagnoseRow("backend", "NAS 后端", false, 0, "未配置服务器地址"))

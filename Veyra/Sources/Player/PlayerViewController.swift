@@ -7,6 +7,8 @@ import AVKit
 extension Notification.Name {
     /// HeaderAssetLoader 注册表被整体重置（本会话伪 URL 全部失效）
     static let veyraLoaderDidReset = Notification.Name("veyraLoaderDidReset")
+    /// 全屏播放器被用户关闭（close）：前端需要 hgResume 恢复 binge/首页状态（修白屏）
+    static let veyraPlayerDidClose = Notification.Name("veyraPlayerDidClose")
 }
 
 /// 带 Referer/UA/Authorization 头的 URL 播放方案：
@@ -858,7 +860,12 @@ final class PlayerViewController: UIViewController {
         HeaderAssetLoader.close()
         player.pause()
         player.removeAllItems()
-        dismiss(animated: true)
+        dismiss(animated: true) { [weak self] in
+            _ = self
+            // 对齐安卓：播放器关闭后回 WebView 需触发 hgResume → __bingeSync，
+            // 前端自己恢复首页/刷剧层（iOS 未触发会白屏）。
+            NotificationCenter.default.post(name: .veyraPlayerDidClose, object: nil)
+        }
     }
 
     // MARK: 手势

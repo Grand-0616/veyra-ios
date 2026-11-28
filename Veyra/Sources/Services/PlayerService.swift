@@ -406,7 +406,10 @@ final class PlayerService {
     static func dismissActivePlayer(animated: Bool = true) {
         let dismiss = {
             if let top = topMostViewController() as? PlayerViewController {
-                top.dismiss(animated: animated)
+                top.dismiss(animated: animated) {
+                    // 刷剧 exit / 防叠加收口路径同样要恢复前端状态（与 close() 对齐）
+                    NotificationCenter.default.post(name: .veyraPlayerDidClose, object: nil)
+                }
             }
         }
         if Thread.isMainThread { dismiss() } else { DispatchQueue.main.async(execute: dismiss) }

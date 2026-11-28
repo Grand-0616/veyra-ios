@@ -251,6 +251,7 @@ final class AccountService {
             profile = user
             profile["loggedIn"] = true
         }
+        await resolveAvatarIfNeeded()
         saveProfile()
         bridge?.evaluate("window.hgCloudSynced && window.hgCloudSynced()")
         Task { [weak self] in
@@ -278,6 +279,7 @@ final class AccountService {
             if let userId = user["userId"] as? String, userId == self.userId {
                 profile = user
                 profile["loggedIn"] = true
+                await resolveAvatarIfNeeded()
                 saveProfile()
             }
         } catch {
@@ -287,6 +289,36 @@ final class AccountService {
     }
 
     func refreshProfileNow() async throws -> [String: Any] { try await refreshProfile() }
+
+    /// 头像兜底（对齐安卓 AccountService.java:107-124）：
+    /// 后端 /api/me 与 login 返回的 avatar 是相对路径（/api/avatar/xxx.jpg），
+    /// 前端 app.js:198-201 需要可直接展示的 data URL —— 登录后立即下载转 base64 塞回 profile。
+    private func resolveAvatarIfNeeded() async {
+        guard let avatar = profile["avatar"] as? String,
+              !avatar.isEmpty,
+              !avatar.hasPrefix("data:"),
+              avatar.hasPrefix("/") else { return }
+        var base = backend.base.trimmingCharacters(in: .whitespaces)
+        if base.hasSuffix("/") { base.removeLast() }
+        guard let url = URL(string: base + avatar) else { return }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              !data.isEmpty,
+              let mime = http.mimeType ?? Self.imageMime(data) else { return }
+        profile["avatar"] = "data:\(mime);base64,\(data.base64EncodedString())"
+    }
+
+    private static func imageMime(_ data: Data) -> String? {
+        guard data.count >= 4 else { return nil }
+        let bytes = [UInt8](data.prefix(4))
+        if bytes[0] == 0xFF, bytes[1] == 0xD8 { return "image/jpeg" }
+        if bytes[0] == 0x89, bytes[1] == 0x50 { return "image/png" }
+        if bytes[0] == 0x47, bytes[1] == 0x49 { return "image/gif" }
+        if bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46 { return "image/webp" }
+        return nil
+    }
 
     func changePassword(_ args: [String: Any]) async throws -> [String: Any] {
         let body: [String: Any] = [
