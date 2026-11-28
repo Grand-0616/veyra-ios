@@ -186,7 +186,7 @@ final class DispatchGate {
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private let lock = NSLock()
 
-    init(maxConcurrent: Int) { self.max = max(1, maxConcurrent) }
+    init(maxConcurrent: Int) { self.max = Swift.max(1, maxConcurrent) }
 
     func acquire() async {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
