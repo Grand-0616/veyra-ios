@@ -17,8 +17,8 @@ final class DeviceLinkService {
         self.bridge = bridge
         self.store = store
         self.account = account
-        // 服务创建（应用启动装配 HostServices）即启动周期心跳，幂等。
-        startHeartbeat()
+        // 周期心跳延迟到启动完成后（错开冷启动窗口，避免与首屏加载争资源）。
+        // startHeartbeat() 由 BridgeCenter 首次 handleForeground 时触发。
     }
 
     // MARK: - 周期心跳（Android 5 分钟一次的 device register）

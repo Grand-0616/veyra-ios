@@ -18,6 +18,7 @@ targets:
     platform: iOS
     sources:
       - path: Veyra/Sources
+      - path: Veyra/Assets.xcassets
       - path: Veyra/Resources/Web
         type: folder
         buildPhase: resources

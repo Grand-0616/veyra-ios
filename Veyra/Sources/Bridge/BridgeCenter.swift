@@ -111,6 +111,7 @@ final class BridgeCenter: NSObject, WKScriptMessageHandler {
     func handleForeground() {
         evaluate("window.hgResume && window.hgResume()")
         dispatch.services.accountForeground()
+        dispatch.services.device.startHeartbeat()  // 首次前台才启动周期心跳（幂等）
     }
 
     /// Android MainActivity.java:564 等价：window.hgTheme(<dark 布尔>) 推送系统明暗。
