@@ -149,7 +149,7 @@ final class BridgeCenter: NSObject, WKScriptMessageHandler {
 enum JSON {
     static func stringify(_ value: Any) -> String? {
         guard JSONSerialization.isValidJSONObject(value),
-              let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
+              let data = SafeJSON.data(withJSONObject: value, options: [.sortedKeys]),
               let text = String(data: data, encoding: .utf8) else { return nil }
         return text
     }
@@ -170,9 +170,20 @@ enum JSON {
 
 extension String {
     var jsonLiteral: String {
-        // 兜底返回带引号的 "null" 字面量（与 JS 端字符串 "null" 对齐），空串会破坏实参数。
-        let data = (try? JSONSerialization.data(withJSONObject: self)) ?? Data("\"null\"".utf8)
-        return String(data: data, encoding: .utf8) ?? "\"null\""
+        // 根因修复：裸字符串是非法 JSON 顶层类型，NSJSONSerialization 会抛
+        // NSException（try? 接不住 → abort）。必须加 .fragmentsAllowed，
+        // 并走 SafeJSON 的 ObjC @try/@catch 护栏，失败再手动转义兜底。
+        if let data = SafeJSON.data(withJSONObject: self, options: [.fragmentsAllowed]),
+           let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        let escaped = self
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\t", with: "\\t")
+        return "\"\(escaped)\""
     }
 }
 

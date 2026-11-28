@@ -143,14 +143,17 @@ final class BackendClient {
         request.timeoutInterval = timeout
         if let body {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            guard let payload = SafeJSON.data(withJSONObject: body) else {
+                throw BridgeError("请求体序列化失败")
+            }
+            request.httpBody = payload
         }
         if auth, !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw BridgeError("网络错误") }
-        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        let json = (SafeJSON.object(with: data)) as? [String: Any] ?? [:]
         guard (200..<300).contains(http.statusCode) else {
             throw BridgeError(json["error"] as? String ?? "请求失败(\(http.statusCode))")
         }
@@ -201,14 +204,14 @@ final class AccountService {
     private func loadProfile() -> [String: Any] {
         if let text = store.string("account-profile"),
            let data = text.data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+           let obj = SafeJSON.object(with: data) as? [String: Any] {
             return obj
         }
         return ["userId": "", "username": "", "role": "", "loggedIn": false, "avatar": ""]
     }
 
     private func saveProfile() {
-        if let data = try? JSONSerialization.data(withJSONObject: profile),
+        if let data = SafeJSON.data(withJSONObject: profile),
            let text = String(data: data, encoding: .utf8) {
             store.set(text, for: "account-profile")
         }
@@ -342,7 +345,7 @@ final class AccountService {
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw BridgeError("头像上传失败")
         }
-        return (try? JSONSerialization.jsonObject(with: resp)) ?? true
+        return (SafeJSON.object(with: resp)) ?? true
     }
 
     /// download-targets：{devices:[],storages:[]} —— 设备列表来自后端 devices + 本机。

@@ -131,7 +131,7 @@ final class DownloadService {
         lock.lock(); defer { lock.unlock() }
         let arr = tasks.map { $0.snapshot() }
         guard JSONSerialization.isValidJSONObject(arr),
-              let data = try? JSONSerialization.data(withJSONObject: arr) else { return }
+              let data = SafeJSON.data(withJSONObject: arr) else { return }
         let tmp = persistFile.appendingPathExtension("tmp")
         do {
             try data.write(to: tmp)
@@ -144,7 +144,7 @@ final class DownloadService {
 
     private func loadPersisted() {
         guard let data = try? Data(contentsOf: persistFile),
-              let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else { return }
+              let arr = (SafeJSON.object(with: data)) as? [[String: Any]] else { return }
         lock.lock(); defer { lock.unlock() }
         for o in arr {
             let id = o["id"] as? String ?? ""
@@ -1157,13 +1157,14 @@ private actor HongguoVidsFetcher {
         req.httpMethod = "POST"
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: ["series_id": seriesId])
+        guard let payload = SafeJSON.data(withJSONObject: ["series_id": seriesId]) else { return nil }
+        req.httpBody = payload
         req.timeoutInterval = 20
         // 红果风控 = HTTP 200 空 body：非 2xx / 空 / 无 vid 一律 nil，交后端兜底。
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               !data.isEmpty,
-              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let json = (SafeJSON.object(with: data)) as? [String: Any],
               let det = (json["data"] as? [String: Any])?["video_data"] as? [String: Any],
               let list = det["video_list"] as? [[String: Any]] else { return nil }
         let vids: [String] = list.compactMap { $0["vid"] }.map { String(describing: $0) }.filter { !$0.isEmpty }

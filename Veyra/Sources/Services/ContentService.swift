@@ -156,7 +156,7 @@ final class ContentService {
 
     /// 写前端可见缓存（"cached" 动作读取，veyra.appstore 命名空间）
     private func saveCache(_ key: String, _ value: [String: Any]) {
-        if let data = try? JSONSerialization.data(withJSONObject: value),
+        if let data = SafeJSON.data(withJSONObject: value),
            let text = String(data: data, encoding: .utf8) {
             store.cachedWrite(key, value: text)
         }
@@ -1088,7 +1088,7 @@ actor ContentDiskCache {
     func set(_ key: String, _ value: [String: Any]) {
         memory[key] = value
         guard let dir = directory,
-              let data = try? JSONSerialization.data(withJSONObject: value) else { return }
+              let data = SafeJSON.data(withJSONObject: value) else { return }
         let url = dir.appendingPathComponent(Self.safeKey(key) + ".json")
         try? data.write(to: url, options: .atomic)
         // 上限 64 个磁盘条目：按文件名简单轮转
@@ -1104,7 +1104,7 @@ actor ContentDiskCache {
         if let hit = memory[key] { return hit }
         guard let dir = directory,
               let data = try? Data(contentsOf: dir.appendingPathComponent(Self.safeKey(key) + ".json")),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+              let obj = SafeJSON.object(with: data) as? [String: Any] else { return nil }
         memory[key] = obj
         return obj
     }

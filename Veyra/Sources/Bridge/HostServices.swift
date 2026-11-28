@@ -75,7 +75,7 @@ final class KeyValueStore {
     func cachedRead(_ key: String) -> Any? {
         let cache = defaults.dictionary(forKey: "veyra.appstore") ?? [:]
         return (cache[key] as? String).flatMap { text in
-            text.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) }
+            text.data(using: .utf8).flatMap { SafeJSON.object(with: $0) }
         }
     }
     func cachedWrite(_ key: String, value: String) {

@@ -12,6 +12,7 @@ settings:
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGN_IDENTITY: ""
     ENABLE_BITCODE: "NO"
+    SWIFT_OBJC_BRIDGING_HEADER: Veyra/Sources/Veyra-Bridging-Header.h
 targets:
   Veyra:
     type: application

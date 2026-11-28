@@ -430,7 +430,7 @@ final class RemoteStorageService {
         loadedJobs = true
         guard let text = store.string(Self.transfersKey),
               let data = text.data(using: .utf8),
-              let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
+              let array = SafeJSON.object(with: data) as? [[String: Any]] else { return }
         jobs = array.map { TransferJob.fromSnapshot($0) }
     }
 
@@ -442,7 +442,7 @@ final class RemoteStorageService {
 
     private func persistJobsLocked() {
         let snapshots = jobs.map { $0.snapshot() }
-        if let data = try? JSONSerialization.data(withJSONObject: snapshots),
+        if let data = SafeJSON.data(withJSONObject: snapshots),
            let text = String(data: data, encoding: .utf8) {
             store.set(text, for: Self.transfersKey)
         }
@@ -462,7 +462,7 @@ final class RemoteStorageService {
     static func storedServers() -> [[String: Any]] {
         guard let text = KeyValueStore.shared.string(serversKey),
               let data = text.data(using: .utf8),
-              var array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+              var array = SafeJSON.object(with: data) as? [[String: Any]] else { return [] }
         var migrated = false
         for (index, server) in array.enumerated() {
             let id = (server["id"] as? String) ?? ""
@@ -497,7 +497,7 @@ final class RemoteStorageService {
             server["pass"] = ""
             sanitized.append(server)
         }
-        if let data = try? JSONSerialization.data(withJSONObject: sanitized),
+        if let data = SafeJSON.data(withJSONObject: sanitized),
            let text = String(data: data, encoding: .utf8) {
             KeyValueStore.shared.set(text, for: serversKey)
         }

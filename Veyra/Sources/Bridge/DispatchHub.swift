@@ -21,7 +21,7 @@ final class DispatchHub {
             defer { self.gate.release() }
             do {
                 guard let data = argsText.data(using: .utf8),
-                      let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                      let obj = SafeJSON.object(with: data) as? [String: Any] else {
                     throw BridgeError("参数解析失败")
                 }
                 let result = try await self.handle(action: action, args: obj)

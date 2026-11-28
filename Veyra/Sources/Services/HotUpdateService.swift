@@ -212,7 +212,9 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhATsW4fXal1GOFzo1M2qH6v7Bbfd3+7L94ik67F8WCkv
             // site.json / theme.json 必须是合法 JSON（深度校验由前端 / ContentService 域负责）。
             for name in ["site.json", "theme.json"] {
                 let data = try Data(contentsOf: dir.appendingPathComponent(name))
-                _ = try JSONSerialization.jsonObject(with: data)
+                guard SafeJSON.object(with: data) != nil else {
+                    throw BridgeError("资源包 \(name) 不是合法 JSON")
+                }
             }
             try validateTheme(at: dir)
             for must in ["app.html", "app.js", "app.css"] {
@@ -230,7 +232,7 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhATsW4fXal1GOFzo1M2qH6v7Bbfd3+7L94ik67F8WCkv
     /// theme.css / background.asset / dock.icons 各项引用必须 theme/ 前缀且文件存在。
     private func validateTheme(at dir: URL) throws {
         let data = try Data(contentsOf: dir.appendingPathComponent("theme.json"))
-        guard let theme = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let theme = SafeJSON.object(with: data) as? [String: Any] else {
             throw BridgeError("theme.json 不是合法 JSON")
         }
         let formatter = ISO8601DateFormatter()
@@ -403,7 +405,7 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhATsW4fXal1GOFzo1M2qH6v7Bbfd3+7L94ik67F8WCkv
 
     private func readState() -> HotUpdateState {
         guard let data = try? Data(contentsOf: stateURL()),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+              let obj = SafeJSON.object(with: data) as? [String: Any] else {
             return HotUpdateState()
         }
         return HotUpdateState(
@@ -420,7 +422,7 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhATsW4fXal1GOFzo1M2qH6v7Bbfd3+7L94ik67F8WCkv
             "active": state.active, "pending": state.pending, "trial": state.trial,
             "previous": state.previous, "blocked": state.blocked,
         ]
-        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        guard let data = SafeJSON.data(withJSONObject: obj) else { return }
         let tmp = root.appendingPathComponent("state.json.tmp")
         do {
             try data.write(to: tmp)
@@ -466,7 +468,7 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhATsW4fXal1GOFzo1M2qH6v7Bbfd3+7L94ik67F8WCkv
 
     private static func parseEnvelope(_ data: Data) throws -> HotUpdateEnvelope {
         guard let text = String(data: data, encoding: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let obj = SafeJSON.object(with: data) as? [String: Any],
               let payloadText = obj["payload"] as? String,
               let signatureText = obj["signature"] as? String,
               let payload = Data(base64Encoded: payloadText),
@@ -477,7 +479,7 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhATsW4fXal1GOFzo1M2qH6v7Bbfd3+7L94ik67F8WCkv
     }
 
     private static func parseMeta(_ envelope: HotUpdateEnvelope) throws -> HotUpdateMeta {
-        guard let obj = try? JSONSerialization.jsonObject(with: envelope.payload) as? [String: Any] else {
+        guard let obj = SafeJSON.object(with: envelope.payload) as? [String: Any] else {
             throw BridgeError("热更新元数据解析失败")
         }
         let schema = asInt(obj["schema"]) ?? 0

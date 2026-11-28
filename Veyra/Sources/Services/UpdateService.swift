@@ -39,7 +39,7 @@ final class UpdateService {
     private func cachedManifest() -> [String: Any] {
         if let text = store.string(Self.manifestKey),
            let data = text.data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+           let obj = SafeJSON.object(with: data) as? [String: Any] {
             return obj
         }
         return ["status": "none"]
@@ -64,7 +64,7 @@ final class UpdateService {
         guard (200..<300).contains(http.statusCode) else {
             throw BridgeError("GitHub 请求失败（\(http.statusCode)）")
         }
-        guard let release = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let release = SafeJSON.object(with: data) as? [String: Any] else {
             throw BridgeError("GitHub 响应解析失败")
         }
         let tag = (release["tag_name"] as? String ?? "").trimmingCharacters(in: .whitespaces)
@@ -94,7 +94,7 @@ final class UpdateService {
             "url": release["html_url"] as? String ?? "",
             "downloadUrl": downloadURL,
         ]
-        if let encoded = try? JSONSerialization.data(withJSONObject: manifest),
+        if let encoded = SafeJSON.data(withJSONObject: manifest),
            let text = String(data: encoded, encoding: .utf8) {
             store.set(text, for: Self.manifestKey)
         }
