@@ -495,6 +495,15 @@ final class PlayerViewController: UIViewController {
         containerView.layer.addSublayer(playerLayer)
         view.addSubview(containerView)
 
+        // 保险：一进入实际播放就撤转圈（覆盖所有入队路径，含秒播/换集）
+        statusObservers.append(player.observe(\.timeControlStatus) { [weak self] p, _ in
+            DispatchQueue.main.async {
+                if p.timeControlStatus == .playing {
+                    self?.loadingIndicator.stopAnimating()
+                }
+            }
+        })
+
         NotificationCenter.default.addObserver(
             self, selector: #selector(itemDidPlayToEnd),
             name: .AVPlayerItemDidPlayToEndTime, object: nil)
@@ -613,6 +622,7 @@ final class PlayerViewController: UIViewController {
                 enqueue(playable: warmed)
                 observe(item: warmed.item)
                 player.play()
+                loadingIndicator.stopAnimating()
                 itemLoaded = true
                 updateHeader()
                 prewarmNext()
